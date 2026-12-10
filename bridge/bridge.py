@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""dsh-bridge：给"小鲸"用的本地任务桥（阶段一：只读）。
+"""dsh-bridge：给聊天机器人用的本地任务桥（阶段一：只读）。
 
 HTTP（只监听 127.0.0.1）：
   POST /run      {"text": "...", "user_id": "..."} -> {"ok":true,"job_id":"..."}

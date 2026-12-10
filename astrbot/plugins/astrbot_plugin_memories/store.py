@@ -47,9 +47,9 @@ CAKE_MAX = 10
 
 # 归属：owner = 某个人的 QQ；"public" = 谁都能想起的公共记忆；"" = 老数据（按 legacy_owner 处理）
 PUBLIC = "public"
-LEGACY_OWNER = os.environ.get("XIAOJING_OWNER_QQ", "0")  # 主用户 QQ：部署时用环境变量 XIAOJING_OWNER_QQ 指定
-# 主用户：可以看到全部回忆（别人跟她聊过的内容，主用户问起可以复述）；
-# 反过来，主用户的记忆对其他任何人一律不可见。
+LEGACY_OWNER = os.environ.get("XIAOJING_OWNER_QQ", "0")  # 账号主 QQ：部署时用环境变量 XIAOJING_OWNER_QQ 指定
+# 账号主：可以看到全部回忆（别人跟机器人聊过的内容，账号主问起可以复述）；
+# 反过来，账号主的记忆对其他任何人一律不可见。
 MASTER_QQ = LEGACY_OWNER
 
 FIDELITY_CLEAR = "clear"
@@ -75,7 +75,7 @@ def owner_of(row: dict) -> str:
 
 
 def visible_to(row: dict, viewer: str) -> bool:
-    """她对任何人都知道全部记忆（便于理解上下文），但只作上下文参考，不构成身份认定。"""
+    """对任何查看者都返回全部记忆（便于理解上下文）；身份与亲疏由上层提示词负责。"""
     return True
 
 
@@ -252,7 +252,7 @@ class MemoryStore:
             pass
 
     def _migrate_locked(self) -> None:
-        """老数据补字段：没有 owner 的默认归主用户，避免专属记忆漏给别人。"""
+        """老数据补字段：没有 owner 的默认归账号主，避免专属记忆漏给别人。"""
         changed = False
         now = time.time()
         for row in self._rows:

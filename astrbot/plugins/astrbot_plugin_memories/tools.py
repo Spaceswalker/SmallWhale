@@ -30,7 +30,7 @@ NOTE_BASE_DESC = (
 
 def sender_of(event: AstrMessageEvent) -> str:
     try:
-        # 电脑端（webchat）只有主用户在用：一律按主用户身份处理，和 QQ 记忆互通
+        # 电脑端（webchat）只有账号主在用：一律按账号主身份处理，和 QQ 记忆互通
         if str(event.get_platform_name() or "").lower() == "webchat":
             return os.environ.get("XIAOJING_OWNER_QQ", "0")
         return str(event.get_sender_id() or "").strip()

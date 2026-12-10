@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """偷看一眼他在干什么（只读、只看当前窗口标题与进程名，不读历史/不看 cookie）。
 
-产出一份"人话级别"的快照，供小鲸决定要不要吃醋/催他睡觉。
+产出一份"人话级别"的快照，供上层决定要不要关心/催睡。
 """
 import re
 import subprocess
@@ -116,7 +116,7 @@ def classify(snap):
     return "idle", "在电脑前但没干什么特别的", "前台：%s" % (fg[:40] or "桌面")
 
 
-# —— PET3:peekhint 给她一句"我看到你在…"的人话，供吃醋/催睡用 ——
+# —— PET3:peekhint 一句"我看到你在…"的人话，供关心/催睡用 ——
 def peek_hint(snap=None):
     """返回 dict(kind, human, detail, line)。line 是可直接塞进提示词的一句话。"""
     s = snap if snap is not None else snapshot()

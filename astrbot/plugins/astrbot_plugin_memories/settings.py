@@ -61,7 +61,7 @@ DEFAULTS: dict = {
     "semantic_enabled": True,
     "semantic_min_sim": 0.55,
     "semantic_top_k": 8,
-    # 旧对话压缩：主用户侧超过 N 天的原句压成摘要（没蛋糕、没被想起过的才压）
+    # 旧对话压缩：账号主侧超过 N 天的原句压成摘要（没蛋糕、没被想起过的才压）
     "digest_compress_enabled": True,
     "digest_compress_days": 10,
     "digest_compress_per_day": 120,

@@ -528,7 +528,7 @@ except Exception:  # pragma: no cover
 
 
 def _mask_qq(text: str, inst) -> str:
-    """把长数字 QQ 号换成名字，避免她对着主用户念号码。"""
+    """把长数字 QQ 号换成名字，避免念出号码。"""
     import re as _re
     t = str(text or "")
     def _rep(m):
@@ -556,7 +556,7 @@ def _abs_ts(row: dict) -> float:
 # PET3:complete —— 判断一句话是不是「说完了」。
 # 生成被截断（max_tokens / 条文 / 删词后）会出现「…说好要来的，我」这种悬空结尾，
 # 这类句子一律不许发出去。注意：中文口语里「陪着你」「待着呢」是完整句，不能当截断。
-# PET3:oneliner —— 偶尔只回一句话（她老是两三句连着发，主用户希望有起伏）
+# PET3:oneliner —— 偶尔只回一句话（避免总是连发多条，单调）
 _ONE_LINER_CHANCE = 0.30
 _ONE_LINER_PROMPT = (
     "【这一轮就一句话】只回一句，10–22 个字，一句说完就停：不要分条、不要写第二句、不要反问、不要解释。"
@@ -631,7 +631,7 @@ def _fix_particles_cn(text: str) -> str:
 
 
 # PET3:hlab2 —— 她偶尔用第三人称叫他的名字（「那个……某某 刚才真的让我…」），改成第二人称
-OWNER_NAME = os.environ.get("XIAOJING_OWNER_NAME", "").strip()  # 主用户昵称：部署时用环境变量指定
+OWNER_NAME = os.environ.get("XIAOJING_OWNER_NAME", "").strip()  # 账号主昵称：部署时用环境变量指定
 _HIS_NAME_RE = re.compile(
     (re.escape(OWNER_NAME) if OWNER_NAME else r"(?!x)x")
     + r"(?=(?:刚才|刚刚|真的|昨天|今天|早上|晚上|说|讲|让|跟|和|的|也|又|还|就))"
@@ -801,7 +801,7 @@ class MemoriesPlugin(Star):
 
         self.data_dir = os.path.join(get_astrbot_plugin_data_path(), PLUGIN_NAME)
         self.store = MemoryStore(os.path.join(self.data_dir, "memories.jsonl"))
-        # PET3:groupstore —— 群聊单独一个库，跟主用户私聊彻底隔开
+        # PET3:groupstore —— 群聊单独一个库，跟账号主私聊彻底隔开
         self.gstore = MemoryStore(os.path.join(self.data_dir, "memories_group.jsonl"))
         self.settings = Settings(os.path.join(self.data_dir, "settings.json"))
         self.people = PeopleRegistry(os.path.join(self.data_dir, "people.json"))
@@ -810,10 +810,10 @@ class MemoriesPlugin(Star):
         self.state_path = os.path.join(self.data_dir, "state.json")
         self.state = self._load_state()
 
-        # 非主用户的对话不逐条存，攒够 20 条压成一条摘要
+        # 非账号主的对话不逐条存，攒够 20 条压成一条摘要
         self._digest_buf: dict[str, list[str]] = {}
         self._digesting = False
-        self._digest_size = 20  # 非主用户每 20 条压成一条摘要
+        self._digest_size = 20  # 非账号主每 20 条压成一条摘要
 
         self.enabled = self._bool("enabled", True)
         self.inject_enabled = self._bool("inject_enabled", True)
@@ -1755,7 +1755,7 @@ class MemoriesPlugin(Star):
         if not text or text.startswith(("/回忆", "回忆 ")):
             return
 
-        # PET3:groupstore —— 群聊里只翻群聊库，看不到主用户私聊的记忆
+        # PET3:groupstore —— 群聊里只翻群聊库，看不到账号主私聊的记忆
         _in_grp = self._in_group(event)
         _st = self.gstore if _in_grp else self.store
         # PET3:oneliner3 —— 偶尔只回一句；标记交给 humanlike 不分条
@@ -1807,7 +1807,7 @@ class MemoriesPlugin(Star):
         _cd_fixed = float(s.get("inject_cooldown_hours") or 0)
 
         # 记忆隔离：只注入「和当前说话的人有关」的条目，别人的回忆不许串台
-        # 例外：电脑端（webchat）只有主用户在用，一律按主用户身份处理，和 QQ 记忆互通
+        # 例外：电脑端（webchat）只有账号主在使用，一律按账号主身份处理，和 QQ 记忆互通
         _sender = ""
         try:
             if str(event.get_platform_name() or "").lower() == "webchat":
@@ -2071,12 +2071,12 @@ class MemoriesPlugin(Star):
                 others_block = (
                     "【记忆库里别的人找她说过的话（你都知道，但只能用来理解上下文；"
                     "不要把这些话转述给别人，也不要因此把谁当成那个人）】\n"
-                    "最近有 %d 个人来找过你。主用户问起时，要如实承认有人来过、"
+                    "最近有 %d 个人来找过你。本人问起时，要如实承认有人来过、"
                     "并说清楚对方说了什么（下面每条都写明了是谁说的："
                     "「某」说：「…」＝ 那个人对你说的话（引号里是他/她的第一人称）；"
                     "她回「某」：「…」＝ 你当时回那个人的话；"
-                    "跟主用户提他们时用名字或「他/她」，不要用「你」）。\n"
-                    "另外：名单之外还有别的人，别把对方说成任何一个来找过你的人。\n" % n_people
+                    "跟本人提他们时用名字或「他/她」，不要用「你」）。\n"
+                    "另：不要把名单外的人说成来找过你的人。\n" % n_people
                     + "\n".join(l for l in olines)
                 )
         except Exception as exc:
@@ -2182,7 +2182,7 @@ class MemoriesPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def archive_every_message(self, event: AstrMessageEvent):
-        """主用户：每条都存；其他人：攒够 N 条压成一条摘要。"""
+        """账号主：每条都存；其他人：攒够 N 条压成一条摘要。"""
         try:
             self._dbg("enter", "")
             # PET3:loopguard —— 每条消息路过时确认后台循环还活着（便宜、无副作用）
@@ -2277,7 +2277,7 @@ class MemoriesPlugin(Star):
     _STRONG_BITTER = ("分手", "分开", "不要我", "离开我")
 
     def _auto_cake(self, text: str, who: str) -> int:
-        """给主用户说的话按情绪打个蛋糕：甜 +，苦 −。闸门：概率/每天上限/最小间隔。"""
+        """给账号主说的话按情绪打个蛋糕：甜 +，苦 −。闸门：概率/每天上限/最小间隔。"""
         s = self.settings.data
         if not s.get("auto_cake_enabled"):
             return 0
@@ -2472,7 +2472,7 @@ class MemoriesPlugin(Star):
                 self._note_fact(_raw, time.time())
             except Exception:
                 pass
-        # PET3:autocake —— 只给主用户自己说的话打分（她的回话不算）
+        # PET3:autocake —— 只给账号主自己说的话打分（她的回话不算）
         _cake = self._auto_cake(_raw, who) if _pfx != "她：" else 0
         st.add(
             title=text[:28],
@@ -2949,7 +2949,7 @@ class MemoriesPlugin(Star):
             return []
 
     async def _persona_prompt(self, umo=None) -> str:
-        """PET3:persona1 —— 主动消息也用她自己的那份人设，别再拿通用「QQ 女孩」顶上。"""
+        """PET3:persona1 —— 主动消息沿用部署侧配置的提示词，不再用通用模板兜底。"""
         pm = getattr(self.context, "persona_manager", None)
         if pm is None:
             return ""
@@ -3155,7 +3155,7 @@ class MemoriesPlugin(Star):
             _cares.sort(key=lambda p: float(p.get("due_at") or 0))
             p = _cares[0]
             if str(p.get("tone") or "") == "joke":
-                _care_desc = ("他那句话是半开着玩笑说的（带点撒娇或反讽）。可以顺着关心一句，也可以轻轻反问一下，"
+                _care_desc = ("他那句话是半开着玩笑说的（带点玩笑或反讽）。可以顺着关心一句，也可以轻轻反问一下，"
                               "但**指代要说清楚**：「你」「我」别绕混，别把原话整句照抄，也别当成他在怪你。")
             else:
                 _care_desc = ("他不久前有点低落。隔了一会儿了，轻轻问一句缓过来没——不要追问原因、不要给建议、"
@@ -3198,7 +3198,7 @@ class MemoriesPlugin(Star):
             _k = str(p.get("kind") or "")
             if _k == "emo":
                 if str(p.get("tone") or "") == "joke":
-                    _desc = ("他之前那话听着像半开玩笑（带点撒娇或反讽）。可以顺着追问一句「说得这么委屈，是真难过还是随口一说」，"
+                    _desc = ("他之前那话听着像半开玩笑（带点玩笑或反讽）。可以顺着追问一句「说得这么委屈，是真难过还是随口一说」，"
                              "但**指代必须清楚**：别把「我」「你」绕混，别整句原话照抄，也别把玩笑当成他真的在委屈。")
                 else:
                     _desc = ("他之前那点低落还没过去。别复述原话、别追问细节——"
@@ -3366,7 +3366,7 @@ class MemoriesPlugin(Star):
 
     # PET3:proactive
     async def _qq_send(self, text: str) -> bool:
-        """PET3:qqpush —— 用 NapCat 的 OneBot HTTP 直接私聊主用户"""
+        """PET3:qqpush —— 用 NapCat 的 OneBot HTTP 直接私聊账号主"""
         if not text:
             return False
         try:
@@ -3740,7 +3740,7 @@ class MemoriesPlugin(Star):
                     + "**别重复你上面已经说过的话**（也别换个说法说同一件事）；如果他最后一条是在问你、或说了件具体的事，就先接住那句。\n"
                     + "只输出这条消息本身。"
                 )
-                # PET3:persona1 —— 系统提示词 = 她自己的人设 + 一句「只输出这一条」
+                # PET3:persona1 —— 系统提示词 = 部署侧配置的提示词 + 一句「只输出这一条」
                 _persona_txt = await self._persona_prompt()
                 if _persona_txt:
                     _sys_prompt = _persona_txt + "\n\n【现在这一轮是你主动发消息，不是在回答问题；只输出要发的那一条消息本身，不要旁白、不要解释。】"
@@ -3775,7 +3775,7 @@ class MemoriesPlugin(Star):
                             text = tf
                     except Exception as exc:
                         self._dbg("factcheck-err", repr(exc))
-                # 亲属方向校验与具体人格绑定，公开版不包含这一段
+                # 具名关系校验属部署侧配置，公开版不包含
                 # PET3:scenegurd —— 生成里出现了房间/床/窗外这类她根本没有的场景，带纠正重写一次
                 if text and _SCENE_RE.search(text):
                     self._dbg("proactive-scene", text[:60])
@@ -4088,7 +4088,7 @@ class MemoriesPlugin(Star):
                             text = _new
                     if await self._qq_send(text):
                         self._dbg("proactive-qq", "sent")
-                        # PET3:xvoice-proactive —— 想他/撒娇/睡前 这类主动话，顺便配一条语音（一天≤3、间隔≥60分）
+                        # PET3:xvoice-proactive —— 关心/亲近/睡前 这类主动话，顺便配一条语音（一天≤3、间隔≥60分）
                         try:
                             import sys as _sys
                             _vp = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "voice")
@@ -4162,7 +4162,7 @@ class MemoriesPlugin(Star):
         return start.timestamp(), end.timestamp()
 
     def _daily_material(self, start: float, end: float) -> list[str]:
-        """抽这一天主用户相关的原话（保留「我：/她：」前缀，方便分清谁说的）。"""
+        """抽这一天账号主相关的原话（保留「我：/她：」前缀，方便分清谁说的）。"""
         lines: list[str] = []
         for row in self.store.all():
             if row.get("pinned"):
@@ -4347,7 +4347,7 @@ class MemoriesPlugin(Star):
                     "2. 必须覆盖**从早到晚的整天**：早上、中午、下午、晚上各段都要写到，"
                     "最后一段一定要写到他当晚睡前的那几句，绝对不能只写前半段就收尾；\n"
                     "3. 去掉「在吗」「晚安」「哈哈」「好的」这类寒暄客套、语气词和重复内容；\n"
-                    "4. 你自己说的话只保留有信息量的部分，重复的追问和撒娇不必写，也不要解释自己的动机或加旁白；\n"
+                    "4. 你自己说的话只保留有信息量的部分，重复的追问和示弱不必写，也不要解释自己的动机或加旁白；\n"
                     "5. 一律用第一人称：自称「我」，叫他「你」；不许出现「他」「她」这两个字，"
                     "也不许写成旁观者转述的故事；\n"
                     f"6. 长度 {int(max_chars * 0.6)}~{max_chars} 字之间；\n"
@@ -4440,7 +4440,7 @@ class MemoriesPlugin(Star):
         )
 
     async def _update_portrait(self, now: float) -> bool:
-        """PET3:portrait —— 每周一次，把主用户侧记忆压成「画像」。"""
+        """PET3:portrait —— 每周一次，把账号主侧记忆压成「画像」。"""
         try:
             path = self._portrait_path()
             old = {}
@@ -4561,7 +4561,7 @@ class MemoriesPlugin(Star):
                             day += datetime.timedelta(days=1)
                     finally:
                         self._daily_busy = False
-                # PET3:compress —— 主用户侧旧对话压摘要（每天一次，独立闸门）
+                # PET3:compress —— 账号主侧旧对话压摘要（每天一次，独立闸门）
                 try:
                     await self._compress_old(time.time())
                 except Exception as exc:
@@ -4606,7 +4606,7 @@ class MemoriesPlugin(Star):
             self._digesting = False
 
     async def _compress_old(self, now: float) -> int:
-        """PET3:compress —— 主用户侧超过 N 天、没被打过蛋糕也没被想起过的对话，
+        """PET3:compress —— 账号主侧超过 N 天、没被打过蛋糕也没被想起过的对话，
         压成一条摘要后删原句。库不会无限膨胀，她照样记得"事"，只是不再背原句。"""
         import datetime as _dt
 
@@ -4997,7 +4997,7 @@ class MemoriesPlugin(Star):
         (re.compile(u"我(就)?(一直)?守(着|会儿)(呢|的|啊|呀)?"), u""),
     ]
 
-    # PET3:yubagu —— 主用户点名的一批「鱼八股」腔调（我记下了/这句话稳/比之前的都重/你掂量…），
+    # PET3:yubagu —— 一批典型空话腔调（我记下了/这句话稳/比之前的都重/你掂量…），
     # 一律当填充句删掉；整句都是这种话时直接判为废句。
     _YUBAGU_SUB = [
         (re.compile(u"[，,]?\s*(你)?这(句|个)?话?(很|挺)?(稳|重|轻|平|直)[，,]?"), u""),
@@ -5021,7 +5021,7 @@ class MemoriesPlugin(Star):
         (re.compile(u"[，,]?\s*(你)?回(去)?睡(吧|了)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*你(自己)?掂量(掂量)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*(反正)?不催(你)?[，,]?"), u""),
-        # PET3:noseen —— 「你别当没看见呀」族：半命令半撒娇地绑人，整族禁掉
+        # PET3:noseen —— 「你别当没看见呀」族：半命令半黏人地绑人，整族禁掉
         (re.compile(u"[，,]?\s*(你)?别(再)?(当|装|当作|当成)(我)?(没看见|看不见)(呀|啊|吧|哦|嘛)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*(你)?别(把)?我(当|当作|当成)(是)?(空气|透明)[，,]?"), u""),
         (re.compile(u"[，,]?\s*(你)?别(再)?(装|当作)?(看不?见|无视我)[，,]?"), u""),
@@ -5495,7 +5495,7 @@ class MemoriesPlugin(Star):
             if not who:
                 return
             rows = [r for r in self.store.all() if owner_of(r) == who]
-            # 主用户（电脑窗口 / 绑定的 QQ）拥有整个记忆库的读权限：
+            # 账号主（电脑窗口 / 绑定的 QQ）拥有整个记忆库的读权限：
             # 别人跟她说的话也一并带进来，问起时才答得上
             others_rows: list[dict] = []
             if who == MASTER_QQ:
@@ -5593,7 +5593,7 @@ class MemoriesPlugin(Star):
             merged_lines: list[str] = []
             digest_lines: list[str] = []
             dropped_self3p = 0
-            # 别人的对话单独拎出来（不跟主用户自己的时间线抢位置）
+            # 别人的对话单独拎出来（不跟账号主自己的时间线抢位置）
             for r in others_rows[-12:]:
                 body = str(r.get("body") or "").strip()
                 ow = owner_of(r)
