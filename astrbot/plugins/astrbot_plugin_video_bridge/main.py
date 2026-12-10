@@ -20,7 +20,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
-BRIDGE = r"XJ_HOME\video-bridge"
+BRIDGE = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "video-bridge")
 BV_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 SHORT_RE = re.compile(r"(?:b23\.tv|bili2233\.cn)/([0-9A-Za-z]{6,})")
 MARK = "[B站视频]"
@@ -108,7 +108,7 @@ def _job(bvid: str) -> dict:
         return {"ok": False, "err": repr(exc)}
 
 
-@register("astrbot_plugin_video_bridge", "MASTER_NAME",
+@register("astrbot_plugin_video_bridge", "Spaceswalker",
           "B站视频素材桥：把视频变成可聊的内容（不替她说话）", "1.0.0")
 class VideoBridge(Star):
     def __init__(self, context: Context, config: dict = None):

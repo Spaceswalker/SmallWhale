@@ -59,3 +59,13 @@
 `astrbot/plugins/` 下除 `astrbot_plugin_memories` 之外的三个插件（`astrbot_plugin_forward`、`astrbot_plugin_ocr`、`astrbot_plugin_video_bridge`）、`astrbot/persona/banned-phrases.md`、`scripts/`、`docs/`、根目录的 README 与示例配置，均为 **XiaoJing contributors** 原创，按本仓库 `LICENSE`（MIT）发布。
 
 如果你要转发、改编，保留本文件与各文件头部的出处声明即可。
+
+## 四、外部服务（运行时可选，代码与模型都不在本仓库）
+
+| 服务 | 用途 | 地址 | 说明 |
+| --- | --- | --- | --- |
+| **Breeze Blue** | 语音合成（TTS） | 网站 <https://breezeblue.ai> · 接口 `https://api.breeze.blue` | 我们用的**语音模型来源**：平台上的「**大肥鱼**」官方音色（机灵 `YOUR_VOICE_ID_1`、晕乎 `YOUR_VOICE_ID_2`）。本仓库**不含任何语音模型文件或权重**，只记录音色 ID、调用方式（`POST /v1/text-to-speech/{voice_id}`）。需要自己注册并申请 API Key（`brz_` 开头），按字符计费，额度每天在网站上领取 |
+| **DeepSeek Harness** | 工具层的执行端 | 自备 CLI/二进制 | `bridge/` 把「看屏幕、读改文件」的活交给它执行；模型只产出 JSON 计划，执行器负责白名单与批准。可选，不装就只是没有工具能力 |
+| 任意 OpenAI 兼容 LLM | 对话模型 | 自行选择 | 在 AstrBot 里配 provider，本仓库不绑定任何一家 |
+
+> 以上均为**外部服务**，不由本仓库分发、代理或转售；密钥与用量由使用者自己承担。

@@ -28,7 +28,7 @@ help: |-
 
   面板页：插件管理 → 她自己的小回忆 → 回忆总览 / 回忆阈值
 version: 0.5.1
-author: "若剑清（原作者） / XiaoJing contributors（修改）"
+author: 若剑清
 repo: ""
 astrbot_version: ">=4.22,<5"
 support_platforms:

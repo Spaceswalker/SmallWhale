@@ -10,29 +10,7 @@ has_valid_message / has_media_content 判断都不认 Forward），钩子根本�
 """
 
 from __future__ import annotations
-
-# ==== 部署占位符（改成你自己的，或用环境变量 XJ_MASTER_QQ / XJ_MASTER_NAME / XJ_BOT_QQ）====
-import os as _os
-
-
-class _QQStr(str):
-    """和 str / int 都比较得上的 QQ 号，避免上游代码里混用两种类型时判断失效。"""
-
-    def __eq__(self, other):
-        return str(self) == str(other)
-
-    def __ne__(self, other):
-        return str(self) != str(other)
-
-    def __hash__(self):
-        return hash(str(self))
-
-
-MASTER_QQ = _QQStr(_os.environ.get("XJ_MASTER_QQ", "1000000002"))
-BOT_QQ = _QQStr(_os.environ.get("XJ_BOT_QQ", "1000000001"))
-MASTER_NAME = _os.environ.get("XJ_MASTER_NAME", "Master")
-# ==== 占位符结束 ====
-
+import os
 
 import time
 
@@ -45,6 +23,7 @@ from astrbot.core.message.components import Forward
 _MAX_CACHE = 32
 _CACHE_TTL = 600.0
 _MAX_CHARS = 2500
+_OWNER = os.environ.get("XIAOJING_OWNER_QQ", "")
 _MAX_FORWARDS = 2
 _CACHE: dict[str, tuple[float, str]] = {}
 
@@ -52,7 +31,7 @@ _NOTICE_HEAD = (
     "[转发的聊天记录] 他转发了一段聊天给你（不是你俩刚才这段对话）。"
     "里面提到的人和事你可以顺着聊，但别装作当时在场，也别把里面别人的话当成他说的。"
     "记录里写「他：」的就是他本人的话，别人用昵称。"
-    "跟他说话的时候叫「你」，不要用第三人称叫他名字（别说「MASTER_NAME 刚才…」）。\n"
+    "跟他说话的时候叫「你」，不要用第三人称叫他名字。\n"
 )
 _MARK = "[转发的聊天记录]"
 
@@ -97,8 +76,8 @@ def _node_text(node) -> str:
         or str(sender.get("user_id") or "")
         or "某人"
     )
-    # PET3:hlab —— 他自己在记录里的话标成「他」，别用昵称，否则她会学着叫「MASTER_NAME刚才…」
-    if str(sender.get("user_id") or "") == MASTER_QQ:
+    # PET3:hlab —— 他自己在记录里的话标成「他」，别用昵称，否则她会学着叫他的名字
+    if _OWNER and str(sender.get("user_id") or "") == _OWNER:
         name = "他"
     msgs = node.get("message") or node.get("content") or []
     body = msgs if isinstance(msgs, str) else "".join(_seg_text(m) for m in msgs)
@@ -185,7 +164,7 @@ async def _expand_abm(adapter, abm) -> None:
 
 @register(
     "astrbot_plugin_forward",
-    "MASTER_NAME",
+    "Spaceswalker",
     "展开 QQ 合并转发的聊天记录（聊天记录卡片），让她看得见里面写了什么",
     "1.1.0",
 )

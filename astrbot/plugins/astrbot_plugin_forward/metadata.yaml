@@ -1,7 +1,7 @@
 name: astrbot_plugin_forward
 desc: 展开 QQ 合并转发（聊天记录），把里面的内容读进这一轮对话
 version: 1.1.0
-author: "XiaoJing contributors"
+author: Spaceswalker
 repo: ""
 config:
   enabled:

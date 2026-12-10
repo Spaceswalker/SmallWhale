@@ -1,8 +1,3 @@
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """vec.py —— 本地语义检索（bge-small-zh-v1.5 量化 ONNX + onnxruntime CPU）。
 
 - 装不上依赖 / 模型文件没下载时，`enabled()` 返回 False，调用方自动回落纯 BM25。

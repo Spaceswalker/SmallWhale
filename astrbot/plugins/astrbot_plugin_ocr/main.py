@@ -36,7 +36,7 @@ def _tidy(text: str) -> str:
     return "\n".join(lines)
 
 
-@register("astrbot_plugin_ocr", "MASTER_NAME", "本地 OCR：把图片里的文字读进对话（不需要视觉模型）", "1.0.0")
+@register("astrbot_plugin_ocr", "Spaceswalker", "本地 OCR：把图片里的文字读进对话（不需要视觉模型）", "1.0.0")
 class OcrPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)

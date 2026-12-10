@@ -1,11 +1,7 @@
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """给模型用的三个工具：记住一件事、调整蛋糕、想起一些事。"""
 
 from __future__ import annotations
+import os
 
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -36,7 +32,7 @@ def sender_of(event: AstrMessageEvent) -> str:
     try:
         # 电脑端（webchat）只有主用户在用：一律按主用户身份处理，和 QQ 记忆互通
         if str(event.get_platform_name() or "").lower() == "webchat":
-            return "MASTER_QQ"
+            return os.environ.get("XIAOJING_OWNER_QQ", "0")
         return str(event.get_sender_id() or "").strip()
     except Exception:
         return ""
@@ -72,7 +68,7 @@ class MemoryNoteTool(FunctionTool):
                 "people": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "涉及的人，例如 ['示例人物']",
+                    "description": "涉及的人，例如 ['示例用户']",
                 },
                 "tags": {
                     "type": "array",

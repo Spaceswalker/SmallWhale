@@ -1,14 +1,9 @@
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """人物登记簿：QQ 号 ↔ 名字，用来保证「这条回忆是跟谁发生的」。
 
 数据在 data/plugin_data/astrbot_plugin_memories/people.json：
 
     {"people": [
-      {"qq": "10000", "name": "示例人物", "aliases": [], "note": "",
+      {"qq": "1000000000", "name": "示例用户", "aliases": [], "note": "",
        "first_seen": 1792..., "last_seen": 1792...}
     ]}
 """

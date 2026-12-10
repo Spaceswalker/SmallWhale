@@ -91,7 +91,7 @@
 
 面板 → 她自己的小回忆 → **人物**。
 
-回忆里的 `people` 字段存的是名字，但真正用来归类的是 **QQ 号**——所以「和某个人的回忆」不会因为改名而混到别人身上。
+回忆里的 `people` 字段存的是名字，但真正用来归类的是 **QQ 号**——所以「和示例用户的回忆」不会因为改名而混到别人身上。
 
 **QQ 号怎么来的**：插件会监听消息，把发消息的人（QQ + 昵称）记进 `people.json`；写回忆时按名字反查，自动补上 `people_qq`。
 
@@ -173,7 +173,7 @@
 `data/plugin_data/astrbot_plugin_memories/memories.jsonl`，一行一条：
 
 ```json
-{"id":"a1b2c3d4e5f6","title":"第一次一起看烟花","body":"那天风很大，他把外套披在我身上","kind":"event","people":["示例人物"],"tags":["重要"],"cake":3,"happened_at":1792400000.0,"quote":"明年再去一次吧","hits":2,"history":[{"delta":1,"reason":"他说记得那天","at":1792400000.0}],"created_at":1792400000.0,"updated_at":1792400000.0,"last_hit_at":1792400300.0}
+{"id":"a1b2c3d4e5f6","title":"第一次一起看烟花","body":"那天风很大，他把外套披在我身上","kind":"event","people":["示例用户"],"tags":["重要"],"cake":3,"happened_at":1792400000.0,"quote":"明年再去一次吧","hits":2,"history":[{"delta":1,"reason":"他说记得那天","at":1792400000.0}],"created_at":1792400000.0,"updated_at":1792400000.0,"last_hit_at":1792400300.0}
 ```
 
 * `history` 保留最近 20 次加减流水，方便回看“为什么它变成苦的”

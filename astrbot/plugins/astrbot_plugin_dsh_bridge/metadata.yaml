@@ -1,0 +1,6 @@
+name: astrbot_plugin_dsh_bridge
+display_name: 小鲸的电脑工具（dsh-bridge）
+desc: 让小鲸按你的指令去这台电脑上查东西（只读档）：工作区文件、报错日志、端口进程、网页内容等，查完用自己的口气回你。
+version: 1.0.0
+author: Spaceswalker
+repo: local

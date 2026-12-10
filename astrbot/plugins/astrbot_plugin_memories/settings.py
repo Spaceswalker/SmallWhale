@@ -1,8 +1,3 @@
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """小回忆的「阈值」设置：记住的风格、频率、遗忘、整合。
 
 设置存在插件自己的 settings.json 里，面板「回忆阈值」页直接改，

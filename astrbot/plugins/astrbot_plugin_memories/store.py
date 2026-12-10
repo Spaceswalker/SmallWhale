@@ -1,8 +1,3 @@
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """小回忆的存储：单文件 JSONL + 字符二元组检索，零第三方依赖。
 
 一条回忆长这样：
@@ -12,7 +7,7 @@
       "title": "第一次一起看烟花",
       "body": "那天风很大，他把外套披在我身上",
       "kind": "event",              # event / promise / preference / wound
-      "people": ["示例人物"],
+      "people": ["示例用户"],
       "tags": ["重要"],
       "cake": 3,                    # 蛋糕值：正=甜，负=苦
       "hits": 2,
@@ -22,29 +17,6 @@
 """
 
 from __future__ import annotations
-
-# ==== 部署占位符（改成你自己的，或用环境变量 XJ_MASTER_QQ / XJ_MASTER_NAME / XJ_BOT_QQ）====
-import os as _os
-
-
-class _QQStr(str):
-    """和 str / int 都比较得上的 QQ 号，避免上游代码里混用两种类型时判断失效。"""
-
-    def __eq__(self, other):
-        return str(self) == str(other)
-
-    def __ne__(self, other):
-        return str(self) != str(other)
-
-    def __hash__(self):
-        return hash(str(self))
-
-
-MASTER_QQ = _QQStr(_os.environ.get("XJ_MASTER_QQ", "1000000002"))
-BOT_QQ = _QQStr(_os.environ.get("XJ_BOT_QQ", "1000000001"))
-MASTER_NAME = _os.environ.get("XJ_MASTER_NAME", "Master")
-# ==== 占位符结束 ====
-
 
 import json
 import math
@@ -75,7 +47,7 @@ CAKE_MAX = 10
 
 # 归属：owner = 某个人的 QQ；"public" = 谁都能想起的公共记忆；"" = 老数据（按 legacy_owner 处理）
 PUBLIC = "public"
-LEGACY_OWNER = "MASTER_QQ"
+LEGACY_OWNER = os.environ.get("XIAOJING_OWNER_QQ", "0")  # 主用户 QQ：部署时用环境变量 XIAOJING_OWNER_QQ 指定
 # 主用户：可以看到全部回忆（别人跟她聊过的内容，主用户问起可以复述）；
 # 反过来，主用户的记忆对其他任何人一律不可见。
 MASTER_QQ = LEGACY_OWNER
@@ -204,6 +176,13 @@ def _is_pref(row) -> bool:
         return True
     body = str(row.get("body") or "")
     return any(w in body for w in _PREF_WORDS)
+
+
+_FACT_KEEP_RE = re.compile(
+    r"(考试|上课|下课|训练赛|比赛|作业|ddl|截止|面试|答辩|开会|"
+    r"生日|纪念日|经期|生理期|发烧|感冒|头疼|胃疼|医院|吃药|体检|"
+    r"爱吃|爱喝|最喜欢|过敏|答应|约好|说好|承诺)"
+)
 
 
 class MemoryStore:
@@ -571,8 +550,8 @@ class MemoryStore:
 
         A) 只拿正文够长的记忆参与检索：聊天记录里大量「没事」「嗯」这类
            填充句不是记忆，命中它们只会把名额挤掉。
-        B) 必须命中「稀有词」才算相关：只出现在很少几条记忆里的词（考试、
-           某个人、某个地点）才代表真的沾边；只命中「没事」「今天」这种满库都是
+        B) 必须命中「稀有词」才算相关：只出现在很少几条记忆里的词（训练赛、
+           学姐、图书馆）才代表真的沾边；只命中「没事」「今天」这种满库都是
            的词，分数再高也不收。
         """
         q = grams(query)
@@ -622,7 +601,7 @@ class MemoryStore:
         # B) 稀有词门槛：只出现在 ≤max(5, 1% 库容) 条记忆里的二元组才算「真沾边」
         rare_df = max(5, int(N * 0.01))
         # PET3:nameterm —— people / title 里出现过的词，天然算「有信息量」。
-        # 不然「某个名字」这种越常提的名字 df 越高，反而被判成"太常见"→ 检索直接返回空。
+        # 不然「某个总被提起的名字」df 越高，反而被判成"太常见"→ 检索直接返回空。
         _name_terms: set[str] = set()
         for i, row in enumerate(rows):
             if not _retrievable(row):
@@ -717,7 +696,7 @@ class MemoryStore:
             if score >= min_score:
                 scored.append((score, dict(row)))
         # PET3:semantic —— 向量召回补漏：BM25 一个字都撞不上但意思相近的（
-        # 「你知道我说的是谁吗」→「某个地点某个人」）从这里捞回来。
+        # 「你知道我说的是谁吗」→「图书馆学姐」）从这里捞回来。
         if semantic and _vec_enabled() and _vec_mod is not None:
             try:
                 for vid, sim in _vec_mod.query(query, k=semantic_top_k, min_sim=semantic_min_sim):
@@ -788,6 +767,15 @@ class MemoryStore:
                 continue
             cake = int(row.get("cake") or 0)
             if protect_cake and cake != 0:
+                continue
+            # PET3:hitkeep —— 被想起过（hits>0）的不算"长期没被想起"
+            try:
+                if int(row.get("hits") or 0) > 0:
+                    continue
+            except Exception:
+                pass
+            # PET3:factkeep —— 承诺/日期/身体/喜好一类事实不参与遗忘
+            if _FACT_KEEP_RE.search(str(row.get("body") or "")):
                 continue
             if abs(cake) > max_cake:
                 continue

@@ -1,9 +1,4 @@
 # -*- coding: utf-8 -*-
-
-# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
-# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
-# 修改者：XiaoJing contributors
-
 """PET3:convstate —— 对话状态层。
 
 目的：把「他答过什么」「她刚才说过什么」「现在对话里有几个人」这类
@@ -28,7 +23,7 @@ TOPICS = (
     "头疼", "头痛", "头晕", "体育课", "上课", "下课", "考试", "作业", "比赛",
     "训练", "午饭", "晚饭", "早饭", "吃饭", "睡觉", "熬夜", "感冒", "发烧",
     "牙", "胃", "眼睛", "脖子", "腰", "论文", "项目", "答辩", "面试",
-    "兼职", "实习", "某个地点", "宿舍", "教室", "回家", "生日", "洗澡",
+    "兼职", "实习", "图书馆", "宿舍", "教室", "回家", "生日", "洗澡",
 )
 
 # 「已经答过 / 已经解决」的说法
@@ -177,23 +172,90 @@ def _date_material(now: float) -> tuple[str, str]:
     d = datetime.datetime.fromtimestamp(now)
     wd = "一二三四五六日"[d.weekday()]
     key = "date:%s" % d.strftime("%Y-%m-%d")
+    # PET3:datemat2 —— 「今天是周三」这种空日历不再当话题：只有带信息的日子才算素材
     if d.weekday() == 0:
         text = "今天是周一，一周刚开头"
     elif d.weekday() == 4:
         text = "今天周五，明天就周末了"
     elif d.weekday() >= 5:
         text = "今天周%s，是周末" % wd
+    elif d.day == 1:
+        text = "今天是%s月1号，这个月刚开头" % d.month
+    elif d.day <= 3:
+        text = "今天是%s月%s号，月初这几天" % (d.month, d.day)
+    elif d.month == 12 and d.day >= 28:
+        text = "今天是12月%s号，今年快过完了" % d.day
+    elif d.day >= 28:
+        text = "今天是%s月%s号，这个月快到月底了" % (d.month, d.day)
     elif d.month in (3, 4, 5):
         text = "今天周%s，四月的天开始回暖了" % wd if d.month == 4 else "今天周%s，春天了" % wd
     else:
-        text = "今天是周%s" % wd
+        return None, None      # 普通的一天：什么都不产出，免得她拿空日历当话题
     return key, text
 
 
-def build_material_pool(store, viewer: str, data_dir: str, now: float, rng: random.Random | None = None) -> list[dict]:
+# PET3:thread —— 他没讲完的事：地名/事件名 + 承诺句。这是找话题的第一顺位素材。
+THREAD_WORDS = (
+    "上海", "北京", "深圳", "杭州", "南京", "成都", "西安", "广州",
+    "比赛", "训练赛", "讲座", "面试", "考试", "答辩", "实习", "复试", "出差", "旅行", "回家",
+)
+_PROMISE_RE = re.compile(
+    r"(回来|结束|到了|考完|比完|明天|后天|周末|下次|到时候).{0,12}(告诉|说给|讲给|发你|给你看|带你|和你说)"
+)
+
+
+def build_thread_pool(store, viewer: str, now: float, asked_ttl: float = 3 * 86400, state=None, max_age=7 * 86400) -> list:
+    """他没讲完的事：最近 14 天他提过、但之后没再讲的事（或刚发生的），按时间近的优先。"""
+    out = []
+    try:
+        rows = [
+            r for r in (store.all() if store else [])
+            if str(r.get("owner") or "") == viewer and str(r.get("body") or "").startswith("我：")
+        ]
+    except Exception:
+        return out
+    rows.sort(key=lambda r: float(r.get("created_at") or 0))
+    lo = now - 14 * 86400
+    for w in THREAD_WORDS:
+        hits = [r for r in rows if w in str(r.get("body") or "") and float(r.get("created_at") or 0) >= lo]
+        if not hits:
+            continue
+        last = hits[-1]
+        ts = float(last.get("created_at") or 0)
+        if now - ts > max_age:
+            continue          # 超过 7 天的旧事不算「没讲完」
+        if now - ts < 2 * 3600:
+            continue          # 刚聊过，别再追问
+        body = str(last.get("body") or "")[2:].strip()
+        if len(body) < 4:
+            continue
+        key = "thread:%s" % w
+        if state is not None:
+            try:
+                if state.material_used(key, now, asked_ttl):
+                    continue  # 3 天内问过了
+            except Exception:
+                pass
+        ago_h = (now - ts) / 3600.0
+        when = "刚刚" if ago_h < 1 else ("%d 小时前" % ago_h if ago_h < 24 else "%d 天前" % (ago_h / 24))
+        out.append({
+            "key": key, "kind": "thread", "word": w, "ts": ts,
+            "text": "他%s说过一句「%s」。这件事你还不知道后续，可以直接问他一句（只问这一件，一句话问完，不许编你自己的经历）。" % (when, body[:60]),
+        })
+    out.sort(key=lambda m: -float(m["ts"]))
+    return out
+
+
+def build_material_pool(store, viewer: str, data_dir: str, now: float, rng: random.Random | None = None, state=None) -> list[dict]:
     """收集「她自己知道的事」，供找话题用。每项 {key, text}。"""
     rng = rng or random
     out: list[dict] = []
+
+    # 0) 第一顺位：他没讲完的事（上海、比赛、讲座…）
+    try:
+        out.extend(build_thread_pool(store, viewer, now, state=state))
+    except Exception:
+        pass
 
     # 1) 昨天/今天的日记（周报不算日记）
     try:
@@ -244,9 +306,59 @@ def build_material_pool(store, viewer: str, data_dir: str, now: float, rng: rand
     except Exception:
         pass
 
-    # 4) 日期
+    # 3.5) 最近 14 天她自己提过的一个话题（不是他说的，也不跟他重复）
+    try:
+        if store:
+            _lo = now - 14 * 86400
+            rows = [
+                r for r in store.all()
+                if str(r.get("body") or "").startswith("她：")
+                and str(r.get("origin") or "") != "proactive"
+                and float(r.get("created_at") or 0) >= _lo
+            ]
+            rows.sort(key=lambda r: -float(r.get("created_at") or 0))
+            _seen = set()
+            for r in rows[:12]:
+                body = str(r.get("body") or "")[2:].strip().replace("\n", " ")
+                if len(body) < 14 or len(body) > 90:
+                    continue
+                core = body[:12]
+                if core in _seen:
+                    continue
+                _seen.add(core)
+                out.append({"key": "recent:%s" % r.get("id"),
+                            "text": "你最近跟他提过一句：" + body[:80]})
+                if len(_seen) >= 2:
+                    break
+    except Exception:
+        pass
+
+    # 3.6) 季节/天气的感受（只写体感，不编造具体事件）
+    try:
+        _m = datetime.datetime.fromtimestamp(now).month
+        _season = {
+            12: "十二月的天，外头冷得手都不想伸出来",
+            1: "一月最冷的时候，风刮在窗户上呼呼的",
+            2: "二月还冷，但白天一点点变长了",
+            3: "三月了，风没那么扎人了",
+            4: "四月的风是软的，吹着就想在窗边多待一会儿",
+            5: "五月开始有点热了，屋里得开点窗",
+            6: "六月了，一到下午就闷闷的",
+            7: "七月热得厉害，哪儿都不想去",
+            8: "八月还是热，晚上才敢开窗",
+            9: "九月凉下来了，早晚要加件衣服",
+            10: "十月很好，风干干的，天很高",
+            11: "十一月了，天黑得越来越早",
+        }.get(_m)
+        if _season:
+            out.append({"key": "season:%s" % _m, "text": "他那边现在是 " + _season + "。只许问他冷不冷、穿没穿厚——不许描写你自己那边的天气，也不许编你在屋里/窗边/伸手。"})
+    except Exception:
+        pass
+
+    # 4) 日期（可能没有）
     key, text = _date_material(now)
-    out.append({"key": key, "text": text})
+    if key and text:
+        out.append({"key": key, "text": text})
 
     rng.shuffle(out)
     return out
