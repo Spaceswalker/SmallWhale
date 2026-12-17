@@ -11,6 +11,8 @@
 | NapCat | QQ ↔ OneBot v11 适配 | <https://github.com/NapNeko/NapCatQQ> | **无许可证**（上游未发布 LICENSE，默认保留所有权利；仓库 README 现为 `## Ending`，Releases 已清空，Docker 镜像已下架） |
 | QQNT | 被 NapCat 注入的 QQ 客户端 | 腾讯 | 腾讯软件许可 |
 
+插件在需要时还会导入以下开源运行时包（本仓库不分发它们）：`numpy`（BSD-3-Clause）、`onnxruntime`（MIT）、`tokenizers`（Apache-2.0）、`quart`（MIT，AstrBot 通常已包含）、`Pillow`（HPND/MIT-CMU）、`websocket-client`（Apache-2.0）。具体版本与使用条款以各自上游发行页为准。
+
 > 因为 NapCat 无许可证、且其本地整合包内附带腾讯 QQ 客户端，本仓库**不分发、不转发、不镜像**它的任何文件，
 > 也不转售、不打包 QQ。`docs/napcat.md` 只提供「如何自己获取 + 如何校验 + 如何接入 + 有哪些风险」。
 > 校验值见 `napcat/CHECKSUMS.txt`（对的是我们自测跑通的版本，不是官方承诺）。
@@ -20,11 +22,11 @@
 
 - 原始插件名：`astrbot_plugin_memories`（"她自己的小回忆"）
 - **原作者：若剑清**
-- 原始版本：v0.5.1（`metadata.yaml` 保留原 `version` 与 `author` 字段）
+- 原始版本：v0.5.1（`metadata.yaml` 保留原 `version` 字段；`author` 保留原作者并补充修改者）
 - 协议：MIT（原插件目录内的 `LICENSE` 一并保留）
 - 上游仓库地址：原作者未在插件元数据中填写（`repo: ""`），请按插件名在该作者的发布页查找；本项目不对上游地址做猜测。
 - 修改者：XiaoJing contributors
-- 每个 `.py` 文件头部都加了三行出处声明；`metadata.yaml` 的 `author` 写成「若剑清（原作者） / XiaoJing contributors（修改）」。
+- 当前插件的 14 个 `.py` 文件头部都有三行出处声明；其中本项目新增的 `absdate.py`、`companion.py`、`continuity.py`、`life_events.py`、`listening.py`、`proactive_intent.py`、`stories.py` 标明为 XiaoJing contributors 原创（MIT），其余 7 个上游文件的声明写明原作者「若剑清」与修改者「XiaoJing contributors」。`metadata.yaml` 的 `author` 写成「若剑清（原作者） / XiaoJing contributors（修改）」。
 
 我们在这个插件上做的修改（按主题）：
 
@@ -42,7 +44,7 @@
 
 | 出处 | 借鉴了什么 | 落在哪 |
 | --- | --- | --- |
-| `astrbot_plugin_fish_heart`（AstrBot 插件，作者未在元数据中署名） | 「发送前自检」的思路 | `main.py:195` 的 `PET3:scenegurd` —— 我们把它做成了确定性正则（0 token），只拦「她描述自己的身体/物理场景」 |
+| [`astrbot_plugin_fish_heart`](https://github.com/Vivy33/astrbot_plugin_fish_heart) v0.5.6（AstrBot 插件，作者 Vivy33，MIT，Copyright (c) 2026 LLL、Vivy33） | 「发送前自检」的思路 | `astrbot/plugins/astrbot_plugin_memories/main.py` 的 `PET3:scenegurd` —— 我们把它做成了确定性正则（0 token），只拦「她描述自己的身体/物理场景」 |
 | NapCat 官方文档 | QQ 更新守卫（锁 `hotUpdate`）、OneBot 反向 WS 接法 | `napcat/qq-update-guard.ps1`、`napcat/onebot11.example.json`、`docs/napcat.md` |
 | AstrBot 官方文档 | 插件目录结构、`metadata.yaml` 字段、WebUI 端口约定 | `docs/astrbot.md`、`astrbot/config.example.json` |
 
@@ -51,6 +53,8 @@
 ## 四、模型与素材
 
 本仓库不含任何角色模型、贴图、表情、Cubism Core 或个人模型配置。`live2d/` 收录了第三方 Live2D 接口源码：Jingyu Live2D Agent 1.4.0-beta.3（MIT），上游见 <https://github.com/InariNGT-Ofiicial/jingyu-live2d-agent>；上游许可与第三方许可快照见 `live2d/LICENSE`、`live2d/THIRD-PARTY.txt` 与 `live2d/licenses/`。其贡献者与版权信息保留在 `live2d/README.md` 等原文件中。
+
+模型素材（不随本仓库分发）的署名为：原画与拆分 神宫凉子、Live2D 建模 霓虹猫_NeonNeko、编辑 @泣零7ero；授权说明见 `live2d/README.md` 与上游发布页。`live2d/web/vendor/` 中的压缩产物（如 `cubism4.min.js`、`cubism4.colors.min.js`）开头未保留行内版权头，其版权与许可归属以 `live2d/licenses/` 与 `live2d/THIRD-PARTY.txt` 为准。
 
 本仓库不包含也不分发任何角色模型、贴图或 Cubism Core；如需 Live2D 桌宠，请使用你有权使用的模型并遵守其授权。
 

@@ -1,3 +1,7 @@
+# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
+# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
+# 修改者：XiaoJing contributors
+
 """她自己的小回忆（astrbot_plugin_memories）
 
 独立的「事件记忆 + 蛋糕反馈」插件：不依赖、不修改任何其它插件。

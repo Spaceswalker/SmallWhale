@@ -149,9 +149,9 @@
 
 除 `live2d/` 下收录的 Live2D 接口源码外，本仓库不整包转发任何第三方项目；所有借用的部分在 [THIRD-PARTY.md](THIRD-PARTY.md) 里逐文件列明。
 
-- **astrbot_plugin_memories** —— 原插件作者 **若剑清**，MIT，v0.5.1。这里的副本是大幅重写版：每个 `.py` 文件头部都有三行出处声明，`metadata.yaml` 保留原作者，原 `LICENSE` 一并保留。
+- **astrbot_plugin_memories** —— 原插件作者 **若剑清**，MIT，v0.5.1。这里的副本是大幅重写版：每个 `.py` 文件头部都有三行出处声明，`metadata.yaml` 把若剑清标为原作者、XiaoJing contributors 标为修改者，原 `LICENSE` 一并保留。
 - **AstrBot / NapCat / QQNT** —— 运行依赖，由使用者自行获取，本仓库不打包。
-- **借鉴的思路**（代码为本项目自写）：「发送前自检」来自 `astrbot_plugin_fish_heart` 插件的思路；QQ 版本守卫与 OneBot 反向 WS 来自 NapCat 官方文档。
+- **借鉴的思路**（代码为本项目自写）：「发送前自检」来自 [`astrbot_plugin_fish_heart`](https://github.com/Vivy33/astrbot_plugin_fish_heart)（作者 Vivy33，MIT，v0.5.6）的思路；QQ 版本守卫与 OneBot 反向 WS 来自 NapCat 官方文档。
 - **语音模型** —— 「大肥鱼」官方音色由 **Breeze Blue**（<https://breezeblue.ai>，API `https://api.breeze.blue`）提供；本仓库不含任何语音模型文件或权重，只记录用到的音色 ID 与调用方式。
 - **文档推荐的 Live2D 模型** —— 美术 @神宫凉子、绑定 @霓虹猫_NeonNeko、剪辑 @泣零7ero；不在本仓库内，按它自己的使用须知授权。
 - **live2d/** —— **Jingyu Live2D Agent 1.4.0-beta.3**（[InariNGT-Ofiicial](https://github.com/InariNGT-Ofiicial/jingyu-live2d-agent)，MIT）；只收录源码、文档、示例与测试，不含角色模型。

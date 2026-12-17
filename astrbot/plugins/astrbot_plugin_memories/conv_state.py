@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+# 出处：astrbot_plugin_memories（原作者：若剑清，MIT License）
+# 本项目在原作者 v0.5.1 的基础上做了修改（记忆注入、日记总结、语言过滤等，详见 THIRD-PARTY.md）。
+# 修改者：XiaoJing contributors
+
 """PET3:convstate —— 对话状态层。
 
 目的：把「他答过什么」「她刚才说过什么」「现在对话里有几个人」这类

@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+# 出处：本项目新增文件（XiaoJing contributors 原创，MIT License，见仓库根目录 LICENSE）
+# 随 astrbot_plugin_memories 插件发布；原插件为 若剑清 v0.5.1（MIT，许可见同目录 LICENSE）。
+# 转发或改编请保留本声明与出处；第三方思路见 THIRD-PARTY.md。
+
 """PET3:absdate —— 把回忆里的相对时间换成具体日期。
 
 库里存的是原话（「我明天后天都要考试」）。注入时若原样送出，模型会把「明天」

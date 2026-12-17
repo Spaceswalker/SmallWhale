@@ -1,3 +1,7 @@
+# 出处：本项目新增文件（XiaoJing contributors 原创，MIT License，见仓库根目录 LICENSE）
+# 随 astrbot_plugin_memories 插件发布；原插件为 若剑清 v0.5.1（MIT，许可见同目录 LICENSE）。
+# 转发或改编请保留本声明与出处；第三方思路见 THIRD-PARTY.md。
+
 """仅处理账号主的私聊。主动静默计时由宿主保存，陪聊轮数仅在内存中。"""
 import datetime as dt
 import re

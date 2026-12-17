@@ -153,9 +153,9 @@ Voice replies are not synthesised locally — they use the **Breeze Blue** TTS s
 
 Except the vendored Live2D interface source under `live2d/`, this repository does not re-distribute any third-party project; borrowed pieces are listed file by file in [THIRD-PARTY.md](THIRD-PARTY.md).
 
-- **astrbot_plugin_memories** — original plugin by **若剑清**, MIT, v0.5.1. This copy is a heavy rewrite: each `.py` starts with a three-line provenance note, `metadata.yaml` keeps the original author, and the original `LICENSE` is kept.
+- **astrbot_plugin_memories** — original plugin by **若剑清**, MIT, v0.5.1. This copy is a heavy rewrite: each `.py` starts with a three-line provenance note, `metadata.yaml` names 若剑清 as the original author and XiaoJing contributors as the modifier, and the original `LICENSE` is kept.
 - **AstrBot / NapCat / QQNT** — runtime dependencies, obtained by the user, not bundled here.
-- **Borrowed ideas** (code written by us): the pre-send self check comes from `astrbot_plugin_fish_heart`; the QQ version guard and OneBot reverse WS follow NapCat's own docs.
+- **Borrowed ideas** (code written by us): the pre-send self check comes from [`astrbot_plugin_fish_heart`](https://github.com/Vivy33/astrbot_plugin_fish_heart) by Vivy33 (MIT, v0.5.6); the QQ version guard and OneBot reverse WS follow NapCat's own docs.
 - **The voice model** — the official DaFeiYu voices are served by **Breeze Blue** (<https://breezeblue.ai>, API `https://api.breeze.blue`). This repository ships no voice model files or weights, only the voice IDs and the call shape used.
 - **The Live2D model linked in the docs** — art by @神宫凉子, rigging by @霓虹猫_NeonNeko, edit by @泣零7ero; not in this repo, governed by its own usage notice.
 - **live2d/** — **Jingyu Live2D Agent 1.4.0-beta.3** by [InariNGT-Ofiicial](https://github.com/InariNGT-Ofiicial/jingyu-live2d-agent), MIT. Only its source, docs, examples and tests are included; character models are not included.
