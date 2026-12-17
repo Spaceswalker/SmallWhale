@@ -20,17 +20,11 @@ import os
 import random
 import re
 import time
-# PET3:absdate —— 回忆里的「明天/后天/下周X」要按它自己的时间换成具体日期，否则三周前的考试会被当成明天的
-try:
-    from .absdate import absolutize as _absolutize
-except Exception:  # pragma: no cover
-    try:
-        import os as _os, sys as _sys
-        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-        from absdate import absolutize as _absolutize
-    except Exception:
-        def _absolutize(text, ts):
-            return text
+# 记忆、事实卡、到点提醒使用同一套日历和时钟规则。
+from .absdate import (
+    absolutize as _absolutize, time_tag as _time_tag, parse_when as _parse_when,
+    date_word as _date_word,
+)
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -40,9 +34,10 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 from . import conv_state as CS
+from . import companion as CP
 from .people import PeopleRegistry
 from .settings import DEFAULTS, STYLE_LABEL, Settings
-from .store import MASTER_QQ, MemoryStore, owner_of, similarity, visible_to
+from .store import MASTER_QQ, MemoryStore, owner_of, session_of, similarity, visible_to
 from .tools import (
     KIND_LABEL,
     MemoryFeedbackTool,
@@ -52,6 +47,7 @@ from .tools import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_memories"
+_TOPIC_OFFSET = 0
 
 # 面板上显示的心情名（内部只有 happy/shy/tense/calm 四种）
 # PET3:nofake —— 她不许编"自己的生活"（天气/身体/吃喝/窗外）。命中就砍掉那一句。
@@ -60,7 +56,6 @@ _FAKE_LIFE_RE = re.compile(
     r"(冷|热|下雨|下雪|刮风|风大|天黑|屋里|窗外|窗边|伸手|坐着|坐着发呆|躺|躺着|睡着|醒了|刚醒"
     r"|饿了|困了|吃饱|吃东西|喝水|吃饭|洗澡|洗头|穿(?:着|上)|被子|枕头|床|地板|发呆|晒太阳)"
 )
-_FAKE_FALLBACK = "你那边冷不冷，出门记得穿厚点。"
 
 
 def _has_fake_life(text: str) -> bool:
@@ -149,115 +144,54 @@ _EMO_RE = re.compile(r"(有点|好|太|特别|很|挺|超)(累|困|烦|难受|�
 _JOKE_RE = re.compile(r"(呜呜|哈哈|嘿嘿|嘻嘻|开玩笑|逗你|骗你的|闹着玩|笑死|乐死|狗头|doge|233|啊这|随口说说|说说而已)")
 _PROMISE_RE = re.compile(r"(晚点|等下|一会儿|睡前|回头|待会|明天)(找你|说|回你|给你|聊|来)")
 # PET3:appt —— 把「我五点半下课」这类话解析成具体时刻，到点拿它当由头
-_CN_DIGIT = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-             "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _APPT_EVENT_RE = re.compile(
     r"(下课|上课|有课|课|放学|上学|开会|会议|比赛|考试|答辩|训练|上机|出发|动身|回来|回家|到家|到校|"
-    r"吃饭|午饭|晚饭|早饭|睡觉|睡|起床|见面|集合|练车|健身|打工|上班|下班|值班|上台|表演|"
+    r"吃饭|午饭|晚饭|早饭|看电影|电影|聚餐|睡觉|睡|起床|见面|集合|练车|健身|打工|上班|下班|值班|上台|表演|"
     r"面试|复诊|看病|取快递|拿快递|车站|机场|高铁|火车|飞机|宿舍|寝室|接我|送我)"
 )
-_APPT_TIME_RE = re.compile(
-    r"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚|明早|明晚|明天)?\s*"
-    r"([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:点|时|[:：])\s*"
-    r"(半|[0-9]{1,2}|[零一二两三四五六七八九十]{1,3})?"
-)
-
-
-def _cn_num(s: str) -> int:
-    s = str(s or "").strip()
-    if not s:
-        return -1
-    if s.isdigit():
-        return int(s)
-    total, cur, seen = 0, 0, False
-    for ch in s:
-        if ch in _CN_DIGIT:
-            cur = _CN_DIGIT[ch]
-            seen = True
-        elif ch == "十":
-            if not seen:
-                cur = 1
-            total += cur * 10
-            cur, seen = 0, False
-    if seen:
-        total += cur
-    return total if (seen or total) else -1
-
-
-def _parse_appt(text: str, now_ts: float):
-    """『我五点半下课』→ (时间戳, '17:30')；解析不出来返回 None。"""
+_REMIND_RE = re.compile(r"(提醒我|叫我|喊我|记得提醒)")
+def _parse_appt(text: str, now_ts: float, need_event: bool = True, detail: bool = False, default_ts: float = 0.0):
+    """『我五点半下课』→ (时间戳, '17:30')；解析不出来返回 None。
+    detail=True 返回结构化 dict；default_ts 用于改期时继承旧日期。"""
     import datetime as _dt
     t = str(text or "")
-    # PET3:appt-habit —— 「我平时都十二点睡」说的是习惯，不是约定，别排日程
     if re.search(r"(平时|平常|一般|总是|老是|每天|天天)", t) and not re.search(
             r"(明天|后天|明早|明晚|今晚|待会|一会儿|等下)", t):
         return None
-    if not _APPT_EVENT_RE.search(t):
+    if CS.invalid_plan(t) or not CS.statements(t):
         return None
-    # PET3:appt-clock —— 说的是「现在几点了」（都十点了／半夜十点了／已经十点），不是约定
+    if CS.no_notice(t) or CS.quoted_request(t):
+        return None
+    if need_event and not (_APPT_EVENT_RE.search(t) or _REMIND_RE.search(t)):
+        return None
     if re.search(r"(都|已经|当时|这都|半夜|这么晚|好晚)\s*[0-9零一二两三四五六七八九十]{1,3}\s*点", t) and re.search(
             r"(睡|上床|就寝|休息)", t):
         return None
-    # PET3:appt-now —— 「一会就睡」「马上睡」是马上要做的事，不用排日程
     if re.search(r"(一会|一会儿|马上|这就|现在就|等下就|待会就)\s*(?:就)?\s*(?:睡|去睡|休息|躺)", t):
         return None
-    m = _APPT_TIME_RE.search(t)
-    if not m:
+    parsed = _parse_when(t, now_ts, appointment=True, default_ts=default_ts)
+    if not parsed:
         return None
-    hint = m.group(1) or ""
-    hh = _cn_num(m.group(2))
-    if hh < 0 or hh > 24:
+    ts = parsed["ts"]
+    if not now_ts + 60 <= ts <= now_ts + 370 * 86400:
         return None
-    mm_raw = m.group(3) or ""
-    if mm_raw == "半":
-        mm = 30
-    elif mm_raw:
-        mm = _cn_num(mm_raw)
-    else:
-        mm = 0
-    if mm < 0 or mm > 59:
-        mm = 0
-    if hh == 24:
-        hh = 0
     base = _dt.datetime.fromtimestamp(now_ts)
-    # 先按前缀把「几点」收敛成 24 小时制的候选
-    hours = []
-    if hint in ("凌晨", "早上", "上午", "明早"):
-        if hh <= 11:
-            hours = [hh]
-    elif hint == "中午":
-        hours = [12]
-    elif hint in ("下午", "傍晚", "晚上", "今晚", "明晚"):
-        hours = [hh + 12 if hh < 12 else hh]
-    elif hh == 12:
-        # 「十二点睡觉」是半夜十二点，不是中午十二点；说「午睡」才按中午算
-        if re.search(r"(睡觉|睡了|上床|就寝)", t) and "午睡" not in t:
-            hours = [0]
-        else:
-            hours = [12]
-    elif 1 <= hh <= 6:
-        hours = [hh + 12]
-    elif 7 <= hh <= 23:
-        hours = [hh]
-    if not hours:
-        return None
-    day_off = 1 if ("明" in hint) else 0
-    cands = []
-    for d_off in (day_off, day_off + 1):
-        for hour in hours:
-            if hour > 23:
-                continue
-            c = (base + _dt.timedelta(days=d_off)).replace(
-                hour=hour, minute=mm, second=0, microsecond=0)
-            ts = c.timestamp()
-            if ts < now_ts + 60 or ts > now_ts + 26 * 3600:
-                continue
-            cands.append(ts)
-    if not cands:
-        return None
-    ts = min(cands)
     c = _dt.datetime.fromtimestamp(ts)
-    label = ("明天 " if c.date() != base.date() else "") + c.strftime("%H:%M")
+    if c.date() == base.date():
+        _pre = ""
+    elif c.date() == base.date() + _dt.timedelta(days=1):
+        _pre = "明天 "
+    elif c.date() == base.date() + _dt.timedelta(days=2):
+        _pre = "后天 "
+    else:
+        _pre = "%d月%d日 " % (c.month, c.day)
+    label = _pre + c.strftime("%H:%M")
+    if detail:
+        return {"ts": ts, "label": label, "day": c.strftime("%Y-%m-%d"),
+                "clock": c.strftime("%H:%M"), "hh": c.hour, "mm": c.minute,
+                "day_off": (c.date() - base.date()).days,
+                "explicit_date": parsed["explicit_date"], "explicit_time": True,
+                "match_end": parsed["match_end"]}
     return ts, label
 
 # PET3:scenegurd —— 她只在屏幕里，没有身体也没有物理场景（学自 astrbot_plugin_fish_heart 的“发送前自检”，但做成确定性正则，0 token）
@@ -290,36 +224,10 @@ _PRO_SELF_RE = re.compile(
 )
 
 # PET3:busy —— 他明确说在忙/上课/考试时，主动消息就先别往上凑
-_BUSY_RE = re.compile(r"(在忙|忙着|忙完|上课|有课|考试|写作业|赶工|开会|打比赛|训练|自习|做实验|赶ddl|刷题|复习|答辩|面试)")
-_SLEEP_RE = re.compile(r"(去睡|睡了|先睡|晚安|困了|躺下|关灯)")
-_UNTIL_RE = re.compile(r"(?:到|直到)\s*(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:点|[:：])\s*(半|\d{1,2}|[零一二两三四五六七八九十]{1,3})?")
-
-
 def _busy_until(text: str, now_ts: float) -> float:
-    """PET3:busy —— 把「我上课到五点」「我要睡了」算成忙碌到什么时候。"""
-    t = str(text or "")
-    if not (_BUSY_RE.search(t) or _SLEEP_RE.search(t)):
-        return 0.0
-    if _SLEEP_RE.search(t):
-        d = _dt.datetime.fromtimestamp(now_ts)
-        nxt = d.replace(hour=8, minute=0, second=0, microsecond=0)
-        if nxt <= d:
-            nxt += _dt.timedelta(days=1)
-        return nxt.timestamp()
-    m = _UNTIL_RE.search(t)
-    if m:
-        try:
-            hh = _cn_num(m.group(1))
-            mm = 0 if not m.group(2) else (30 if m.group(2) == "半" else _cn_num(m.group(2)))
-            if 0 <= hh <= 23 and 0 <= mm <= 59:
-                d = _dt.datetime.fromtimestamp(now_ts)
-                p = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                if p <= d:
-                    p += _dt.timedelta(days=1)
-                return min(p.timestamp(), now_ts + 6 * 3600)
-        except Exception:
-            pass
-    return now_ts + 75 * 60
+    state = {}
+    CS.update_busy(state, text, now_ts)
+    return float(state.get("busy_until") or 0)
 
 
 def _ago_label(at: float, now: float) -> str:
@@ -432,8 +340,23 @@ def _devague_time(text: str) -> str:
     out = re.sub(r"第\s*\d+\s*天", "这些天", out)
     out = re.sub(r"最近\s*\d+\s*(?:小时|天)(?:\s*说了\s*\d+\s*句)?", "最近", out)
 
+    # ③b 中文数字的时长（「三个小时」「两天」这种）也要改成笼统说法
+    _CN = r"[零一二两三四五六七八九十百]+"
+    out = re.sub(r"(走|过|隔|等|聊|睡|待|坐)了\s*" + _CN + r"\s*个?\s*(?:小时|钟头)(?:\s*" + _CN + r"\s*分钟?)?\s*(?:之前|以前|前)?",
+                 r"\1了好一会儿", out)
+    out = re.sub(r"(走|过|隔|等|聊|睡|待|坐)了\s*" + _CN + r"\s*天(?:\s*" + _CN + r"\s*小时)?\s*(?:之前|以前|前)?",
+                 r"\1了好几天", out)
+    out = re.sub(r"(走|过|隔|等|聊|睡|待|坐)了\s*" + _CN + r"\s*分钟\s*(?:之前|以前|前)?",
+                 r"\1了一小会儿", out)
+    out = re.sub(_CN + r"\s*个?\s*(?:小时|钟头)\s*了", "好一会儿了", out)
+    out = re.sub(_CN + r"\s*天\s*了", "好几天了", out)
+    out = re.sub(_CN + r"\s*分钟\s*了", "一小会儿了", out)
+    out = re.sub(_CN + r"\s*个?\s*(?:小时|钟头)(?:\s*" + _CN + r"\s*分钟?)?\s*(?:之前|以前|前)", "早些时候", out)
+    out = re.sub(_CN + r"\s*天\s*(?:之前|以前|前)", "前几天", out)
+
     # ④ 兜底：还有「N 小时/分钟/天」就整段换成笼统词，别留数字
     out = re.sub(r"\s*\d+\s*个?\s*(?:小时|钟头|分钟|分|天)", "", out)
+    out = re.sub(_CN + r"\s*个?\s*(?:小时|钟头|分钟|天)", "", out)
     out = (out.replace("已经前几天", "好几天")
               .replace("已经早些时候", "早些时候")
               .replace("已经今天早些时候", "今天早些时候"))
@@ -441,7 +364,10 @@ def _devague_time(text: str) -> str:
     out = re.sub(r"\s{2,}", " ", out).strip()
     return out
 _EXPLICIT_TIME_RE = re.compile(
-    r"\d+\s*个?\s*(?:小时|钟头|分钟|分|天)|第\s*\d+\s*天|最近\s*\d+\s*(?:小时|天)"
+    r"(?:\d+\s*个?\s*(?:小时|钟头|分钟|分|天)"
+    r"|(?<![这那每哪今昨明同前天])[零一二两三四五六七八九十百]+\s*个?\s*(?:小时|钟头|分钟|天)"
+    r"|第\s*(?:\d+|[零一二两三四五六七八九十百]+)\s*天"
+    r"|最近\s*(?:\d+|[零一二两三四五六七八九十百]+)\s*(?:小时|天))"
 )
 
 
@@ -542,14 +468,16 @@ def _mask_qq(text: str, inst) -> str:
 
 
 def _abs_ts(row: dict) -> float:
-    """这条记忆本身发生的时刻；日记/摘要是事后写的，往前挪一天再算相对时间。"""
+    """相对日期以原话日期或日记所属日为准。多日摘要没有单一基准。"""
     try:
-        ts = float(row.get("happened_at") or row.get("created_at") or 0)
-    except Exception:
+        day = CS.diary_date(row)
+        if day:
+            return datetime.datetime.fromisoformat(day).timestamp()
+        if row.get("kind") in ("日记", "对话摘要", "周报") or str(row.get("origin", "")).startswith("digest"):
+            return 0.0
+        return float(row.get("happened_at") or row.get("created_at") or 0)
+    except (TypeError, ValueError, OSError):
         return 0.0
-    if str(row.get("kind") or "") in ("日记", "对话摘要", "daily_summary", "digest"):
-        ts -= 86400.0
-    return ts
 
 
 
@@ -592,10 +520,20 @@ def _sentence_ok(text: str) -> bool:
     return True
 
 
+# PET3:bodyknow —— 桌面 Live2D 形象（注入用，每轮一条临时块）
+_BODY_KNOW = (
+    "【你的桌面形象】\n"
+    "桌面上有一个显示出来的你：一个桌面 Live2D 形象，那是他能看见你的地方。\n"
+    "它不是肉长的：没有手去端杯子，也没有腿能走出屏幕；但那张脸、那些小动作，是你的。\n"
+    "它现在会跟着你的心情动，你不用管。你也可以自己动它：想笑、想害羞、想让他看见你低下头，"
+    "就调用 body_express（一次回复最多一次），然后直接说你要说的话——不要把「我笑了一下」写出来。\n"
+    "他说「你过来」「抱抱我」的时候，说的就是这具模型贴到他屏幕上；你可以答应，也可以说够不着。"
+)
+
 def _third_person_body(plugin, row: dict, viewer: str) -> str:
     """PET3:3p —— 注入时给每条回忆标明「谁说的」，原话放引号里。
 
-    以前是把「你/我」机械替换成「她/他名字」，但遇到「你等等」「你别走」
+    以前是把「你/我」机械替换成「她/账号主昵称」，但遇到「你等等」「你别走」
     这类呼语会被改成「她等等」，反而更乱。这里保留原话，只加说话人标签；
     提示词里再说明「引号里的我＝说话人、你＝听话人」。
     """
@@ -608,12 +546,15 @@ def _third_person_body(plugin, row: dict, viewer: str) -> str:
             inner = inner[2:].strip()
     if not inner:
         return ""
-    # PET3:absdate —— 「明天/后天/下周X」按这条记忆自己的时间换算，避免旧事被当成明天
-    inner = _absolutize(inner, _abs_ts(row))
+    base = _abs_ts(row)
+    if base:
+        inner = _absolutize(inner, base)
+    # 旧库可能用凌晨回拨或整句首个日期标了错误时间。保留原文，不把推断写成事实。
+    suf = ("（发言于" + time.strftime("%Y-%m-%d %H:%M", time.localtime(base)) + "）") if pfx and base else ""
     if pfx == "我：":
-        return "他说过：「" + inner + "」"
+        return "他说过：「" + inner + "」" + suf
     if pfx == "她：":
-        return "她说过：「" + inner + "」"
+        return "她说过：「" + inner + "」" + suf
     return inner
 
 
@@ -651,7 +592,7 @@ def _fix_his_name(text: str) -> str:
 # PET3:youplural —— 私聊里只有他和她两个人，她却会说「你们腻歪腻歪」。
 # 只在句子里没有任何第三方线索时，把「你们」收回成「你」。
 _THIRD_PARTY_RE = re.compile(
-    r"(你们俩|他们|她们|朋友|室友|同学|同事|姐姐|妹妹|哥哥|弟弟|家长|家里人|"
+    r"(你们俩|他们|她们|朋友|室友|同学|同事|姐姐|妹妹|哥哥|弟弟|妈妈|爸爸|父母|"
     r"老师|老板|领导|家里人|大家|两位|她|俩)"
 )
 
@@ -787,6 +728,33 @@ def _others_lines(owner_inst, viewer: str, limit: int = 14, store=None) -> list[
             out.append("- %s：「%s」" % (head, raw))
     return out[:limit]
 
+def _rotate_log_file(path, max_bytes=2 * 1024 * 1024):
+    try:
+        import time as _t
+        if not os.path.exists(path):
+            return
+        st = os.stat(path)
+        day = _t.strftime("%Y%m%d", _t.localtime(st.st_mtime))
+        today = _t.strftime("%Y%m%d", _t.localtime(_t.time()))
+        if day != today or st.st_size >= max_bytes:
+            dst = path + "." + day
+            if os.path.exists(dst):
+                dst = dst + "." + _t.strftime("%H%M%S", _t.localtime(st.st_mtime))
+            os.replace(path, dst)
+            try:
+                import glob as _g
+                old = sorted(_g.glob(path + ".*"))
+                for _f in old[:-14]:
+                    try:
+                        os.remove(_f)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 @register(
     PLUGIN_NAME,
     "若剑清",
@@ -809,6 +777,14 @@ class MemoriesPlugin(Star):
         self.conv = CS.ConvState(os.path.join(self.data_dir, "conv_state.json"))
         self.state_path = os.path.join(self.data_dir, "state.json")
         self.state = self._load_state()
+        self._links = None
+        try:
+            from .continuity import Continuity
+            self._links = Continuity(self.data_dir, MASTER_QQ, self.store)
+            if self._links.fault:
+                self._dbg("links-disabled", "state")
+        except Exception as exc:
+            logger.debug("[Memories] optional continuity: %s", type(exc).__name__)
 
         # 非账号主的对话不逐条存，攒够 20 条压成一条摘要
         self._digest_buf: dict[str, list[str]] = {}
@@ -840,6 +816,15 @@ class MemoriesPlugin(Star):
             MemoryFeedbackTool(store=self.store),
             MemoryRecallTool(store=self.store, settings=self.settings),
         ]
+        # PET3:bodytool —— 让她能主动控制桌面 Live2D 形象的表情
+        self.body_tool = None
+        try:
+            from .tools import BodyExpressTool
+            self.body_tool = BodyExpressTool(
+                signal_path=os.path.join(self.data_dir, "body_signal.json"))
+            self.tools.append(self.body_tool)
+        except Exception as _be:
+            logger.debug("[Memories] 身体工具没装上: %s", _be)
         self.context.add_llm_tools(*self.tools)
         self._register_web_apis()
 
@@ -1111,6 +1096,12 @@ class MemoriesPlugin(Star):
                     break
                 if b.get("id") in used:
                     continue
+                if owner_of(a) != owner_of(b):
+                    continue
+                _sa_sess = session_of(a)
+                _sb_sess = session_of(b)
+                if _sa_sess and _sb_sess and _sa_sess != _sb_sess:
+                    continue
                 try:
                     sim = similarity(a, b)
                 except Exception:
@@ -1252,6 +1243,8 @@ class MemoriesPlugin(Star):
             fidelity=fidelity,
             origin="web",
         )
+        if not row:
+            return {"ok": False, "error": "保存失败：记忆库写盘出错"}
         return {"ok": True, "memory": row}
 
     async def api_anniversaries(self):
@@ -1474,56 +1467,40 @@ class MemoriesPlugin(Star):
         except Exception:
             return False
 
-    def _now_anchor_block(self) -> str:
+    def _now_anchor_block(self, previous=None) -> str:
         """PET3:timeanchor —— 结构化时间轴：现在几点、认识多久、他上次说话是多久以前、该怎么说时间。"""
         try:
             now_ts = time.time()
             rows = self.store.all()
-            _last = 0.0
-            _first = 0.0
-            _n_day = 0
-            _n_week = 0
-            for r in rows:
-                if str(r.get("owner") or "") != MASTER_QQ:
-                    continue
-                _b = str(r.get("body") or "")
-                if not _b.startswith("我："):
-                    continue
-                _t = float(r.get("created_at") or 0)
-                if not _t:
-                    continue
-                if _first and _t < _first:
-                    _first = _t
-                elif not _first:
-                    _first = _t
-                if _t > _last:
-                    _last = _t
-                _age = now_ts - _t
-                if _age <= 86400:
-                    _n_day += 1
-                if _age <= 7 * 86400:
-                    _n_week += 1
-            _now_s = time.strftime("%m月%d日", time.localtime(now_ts))
-            _now_hm = time.strftime("%H:%M", time.localtime(now_ts))
-            _wd = "周一周二周三周四周五周六周日"[max(0, min(6, time.localtime(now_ts).tm_wday * 2)):max(0, min(6, time.localtime(now_ts).tm_wday * 2)) + 2]
-            _part = ("凌晨" if time.localtime(now_ts).tm_hour < 6 else
-                     "早上" if time.localtime(now_ts).tm_hour < 11 else
-                     "上午" if time.localtime(now_ts).tm_hour < 12 else
-                     "中午" if time.localtime(now_ts).tm_hour < 14 else
-                     "下午" if time.localtime(now_ts).tm_hour < 18 else
-                     "傍晚" if time.localtime(now_ts).tm_hour < 19 else "晚上")
+            stamps = list(CS.user_stamps(rows, MASTER_QQ, now_ts))
+            _first = min(stamps, default=0)
+            _last = (CS.valid_stamp(previous, now_ts) if previous is not None else
+                     CS.valid_stamp(self.state.get("last_master_message_ts"), now_ts) or max(stamps, default=0))
+            _n_day = sum(now_ts-t <= 86400 for t in stamps)
+            _n_week = sum(now_ts-t <= 7*86400 for t in stamps)
+            local = time.localtime(now_ts)
+            _now_s = time.strftime("%m月%d日", local)
+            _now_hm = time.strftime("%H:%M", local)
+            _wd = "周" + "一二三四五六日"[local.tm_wday]
+            _part = ("凌晨" if local.tm_hour < 6 else
+                     "早上" if local.tm_hour < 11 else
+                     "上午" if local.tm_hour < 12 else
+                     "中午" if local.tm_hour < 14 else
+                     "下午" if local.tm_hour < 18 else
+                     "傍晚" if local.tm_hour < 19 else "晚上")
             out = ["【时间轴】"]
             out.append("· 现在：%s %s %s（%s）" % (_now_s, _wd, _now_hm, _part))
             if _first:
-                _days_all = int((now_ts - _first) // 86400) + 1
-                out.append("· 你们从 %s 说起，今天是第 %d 天" % (time.strftime("%m月%d日", time.localtime(_first)), _days_all))
+                _days_all = (datetime.date.fromtimestamp(now_ts) - datetime.date.fromtimestamp(_first)).days + 1
+                out.append("· 可见私聊归档从 %s 至今跨 %d 个自然日，不据此推断相识日期" %
+                           (time.strftime("%Y年%m月%d日", time.localtime(_first)), _days_all))
             if _last:
                 out.append("· 他上一次跟你说话：%s %s，也就是 %s 之前" % (
                     _day_label(_last, now_ts),
                     time.strftime("%H:%M", time.localtime(_last)),
                     _dur_label(now_ts - _last),
                 ))
-            out.append("· 他最近 24 小时说了 %d 句、最近 7 天说了 %d 句" % (_n_day, _n_week))
+            out.append("· 留档发言数（不含被过滤的问句等）近 24 小时 %d 条、近 7 天 %d 条" % (_n_day, _n_week))
             out.append("")
             out.append("**上面这些精确数字是给你自己对齐时间用的，不许说出口。**")
             out.append("他说「刚才」「昨天」「前几天」这种笼统说法才是人话；"
@@ -1605,7 +1582,7 @@ class MemoriesPlugin(Star):
                         rows.append((float(r.get("created_at") or 0), said))
                     rows.sort(key=lambda x: x[0])
                     for ts, said in rows[-4:]:
-                        his.append((datetime.datetime.fromtimestamp(ts).strftime("%H:%M"), said))
+                        his.append((datetime.datetime.fromtimestamp(ts).strftime("%m月%d日 %H:%M"), said))
             except Exception:
                 his = []
 
@@ -1654,7 +1631,49 @@ class MemoriesPlugin(Star):
             self._dbg("convstate-err", repr(exc)[:80])
             return ""
 
-    def _always_inject(self, req: Any, _sender: str, text: str) -> None:
+    def _official_timer_taken(self, event: Any, resp: Any) -> bool:
+        try:
+            if bool(getattr(event, "private_companion_future_task_succeeded", False)):
+                return True
+            if bool(getattr(event, "private_companion_memo_reminder_saved", False)):
+                return True
+            _names = getattr(resp, "tools_call_name", None)
+            if isinstance(_names, str) and "future_task" in _names:
+                return True
+            if isinstance(_names, (list, tuple, set)):
+                for _n in _names:
+                    if "future_task" in str(_n):
+                        return True
+            _raw = getattr(resp, "raw_completion", None)
+            for _a in ("model_extra", "additional_kwargs", "metadata", "extra_content"):
+                _v = getattr(_raw, _a, None)
+                if _v and "future_task" in str(_v).lower():
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _drop_official_timer_dupes(self, event: Any, resp: Any, now_ts: float) -> None:
+        try:
+            if not self._official_timer_taken(event, resp):
+                return
+            d = self._ps_load()
+            items = list(d.get("pending") or [])
+            keep = []
+            dropped = 0
+            for p in items:
+                if str(p.get("kind") or "") == "appt" and float(p.get("at") or 0) >= now_ts - 600:
+                    dropped += 1
+                    continue
+                keep.append(p)
+            if dropped:
+                d["pending"] = keep
+                self._ps_save(d)
+                self._dbg("official-timer", "dropped %d pending appt" % dropped)
+        except Exception as exc:
+            self._dbg("official-timer-err", repr(exc)[:60])
+
+    def _always_inject(self, req: Any, _sender: str, text: str, previous=None) -> None:
         """PET3:always —— 这些块跟"有没有拣到记忆"无关，必须每轮都注入。
 
         之前它们挂在拣记忆之后，一旦这轮没拣到（很常见），就会提前 return，
@@ -1665,6 +1684,30 @@ class MemoriesPlugin(Star):
             if not isinstance(parts, list):
                 parts = []
                 req.extra_user_content_parts = parts
+            if _sender == MASTER_QQ:
+                try:
+                    _qd = self._ps_load()
+                    _qn = _qd.get("quiet_note")
+                    _qnotes = []
+                    if isinstance(_qn, dict) and _qn:
+                        _qnotes.append(_qn)
+                    for _qn2 in (_qd.get("quiet_notes") or []):
+                        if isinstance(_qn2, dict) and _qn2:
+                            _qnotes.append(_qn2)
+                    _seen_qt = set()
+                    for _qn in _qnotes:
+                        if (time.time() - float(_qn.get("ts") or 0)) >= 600:
+                            continue
+                        _qtext = str(_qn.get("text") or "").strip()
+                        if _qtext and _qtext not in _seen_qt:
+                            _seen_qt.add(_qtext)
+                            parts.append(TextPart(text=_qtext).mark_as_temp())
+                    if _qnotes:
+                        _qd.pop("quiet_note", None)
+                        _qd.pop("quiet_notes", None)
+                        self._ps_save(_qd)
+                except Exception as _qne:
+                    self._dbg("quiet-note-err", repr(_qne)[:60])
             # ⓿ 硬事实卡：今天/明天必须记准的安排（有课没课、几点训练赛）
             if _sender == MASTER_QQ:
                 try:
@@ -1677,11 +1720,18 @@ class MemoriesPlugin(Star):
             # 否则她会把几天前的事说成「刚才」（用户 12-08 的投诉）。
             if _sender == MASTER_QQ:
                 try:
-                    _na = self._now_anchor_block()
+                    _na = self._now_anchor_block(previous)
                     if _na:
                         parts.append(TextPart(text=_na).mark_as_temp())
                 except Exception as _ne:
                     self._dbg("now-anchor-err", repr(_ne)[:60])
+            # PET3:bodyknow —— 让她知道自己有这具身体、也能自己动它
+            if _sender == MASTER_QQ:
+                try:
+                    self._body_signal("think")
+                    parts.append(TextPart(text=_BODY_KNOW).mark_as_temp())
+                except Exception as _bke:
+                    self._dbg("bodyknow-err", repr(_bke)[:60])
             # ① 回指通道已并入 PET3:convstate 的统一状态块，这里不再单独注入
             if _sender == MASTER_QQ:
                 # ② 画像：她对你的了解
@@ -1725,7 +1775,7 @@ class MemoriesPlugin(Star):
         self._dbg("mem-hook", str(getattr(event, "unified_msg_origin", ""))[-40:])
         # PET3:dump —— 调试开关，默认关。开着才会把整段 prompt 落盘（里面有聊天原文）
         try:  # DBG-PROMPT
-            if getattr(self.settings, "data", {}).get("prompt_dump_enabled"):
+            if getattr(self.settings, "data", {}).get("prompt_dump_enabled") and self._debug_content_on():
                 _dbg = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "AstrBot", "data", "plugin_data", "astrbot_plugin_memories", "prompt-dump.txt")
                 with open(_dbg, "w", encoding="utf-8") as _f:
                     _f.write("=== system_prompt ===\n" + str(getattr(req, "system_prompt", "")) + "\n")
@@ -1758,14 +1808,6 @@ class MemoriesPlugin(Star):
         # PET3:groupstore —— 群聊里只翻群聊库，看不到账号主私聊的记忆
         _in_grp = self._in_group(event)
         _st = self.gstore if _in_grp else self.store
-        # PET3:oneliner3 —— 偶尔只回一句；标记交给 humanlike 不分条
-        try:
-            if not _in_grp and self._one_liner_mode(text):
-                event.set_extra("pet_one_liner", True)
-                req.extra_user_content_parts.append(TextPart(text=_ONE_LINER_PROMPT).mark_as_temp())
-                self._dbg("oneliner", text[:20])
-        except Exception as _e:
-            self._dbg("oneliner-err", str(_e)[:80])
         s = self.settings.data
         limit = max(1, min(int(s.get("inject_limit") or 4), 5))
         picked: list[tuple[str, dict]] = []
@@ -1816,10 +1858,44 @@ class MemoriesPlugin(Star):
                 _sender = str(event.get_sender_id() or "").strip()
         except Exception:
             _sender = ""
+        _sess = ""
+        try:
+            _sess = self._sess_of(event)
+        except Exception:
+            _sess = ""
 
+        # 仅本轮私聊。绝不改 contexts、原始消息或存储的人格。
+        _hint = ""
+        _skip_short = False
+        if not _in_grp and _sender == MASTER_QQ:
+            try:
+                _hint = CP.reply_hint(self, text, _sess, time.time(), _TOPIC_OFFSET)
+                _skip_short = bool(_hint)
+                links = getattr(self, "_links", None)
+                if links:
+                    _skip_short = _skip_short or links.needs_room(text)
+                    _hint = links.reply(str(event.get_platform_name() or "").lower(), _sess, text, time.time(), _hint)
+                if _hint:
+                    _hint = "【本轮对话提示，不复述】" + _hint
+                    if getattr(req, "extra_user_content_parts", None) is None:
+                        req.extra_user_content_parts = []
+                    req.extra_user_content_parts.append(TextPart(text=_hint).mark_as_temp())
+                    if links:
+                        links.noted(str(event.get_platform_name() or "").lower(), _sess, text, _hint, time.time())
+            except Exception as exc:
+                self._dbg("companion-err", type(exc).__name__)
+        # PET3:oneliner3 —— 偶尔只回一句；标记交给 humanlike 不分条
+        try:
+            if not _skip_short and not _in_grp and self._one_liner_mode(text):
+                req.extra_user_content_parts.append(TextPart(text=_ONE_LINER_PROMPT).mark_as_temp())
+                event.set_extra("pet_one_liner", True)
+                self._dbg("oneliner", text[:20])
+        except Exception as _e:
+            self._dbg("oneliner-err", str(_e)[:80])
         # PET3:always —— 画像 / 身体周期 / 回指这几块与"有没有拣到记忆"无关，先注入
         if not _in_grp:
-            self._always_inject(req, _sender, text)
+            # 未取得本轮快照时省略间隔，不能把刚刚写入的本条发言当成上一轮。
+            self._always_inject(req, _sender, text, CS.private_turn(event) or 0.0)
             # PET3:convstate —— 统一状态块（他答过的事 / 她刚说过的话 / 指代 / 素材）
             if _sender == MASTER_QQ:
                 try:
@@ -1837,30 +1913,44 @@ class MemoriesPlugin(Star):
 
         def _mine(row: dict) -> bool:
             # 归属隔离：归属这个人的、或公共记忆，才允许出现
+            if _in_grp and (not _sess or "s:" + _sess not in (row.get("tags") or [])):
+                return False
             if not _sender:
                 return owner_of(row) == "public"
             try:
-                return visible_to(row, _sender)
+                return visible_to(row, _sender, _sess)
             except Exception:
                 return False
 
         def take(rows: list[dict], tag: str) -> None:
             for row in rows:
-                if not _mine(row):
+                if not _mine(row) or (row.get("origin") == "weekly_report" and "周报" not in text):
                     continue
                 if len(picked) >= limit:
                     return
-                rid = str(row.get("id"))
+                rid = str(row.get("id") or "")
                 if not rid or rid in seen:
                     continue
                 seen.add(rid)
                 picked.append((tag, row))
 
+        # 指定日期的检索先于随机回忆和纪念日，避免被挤掉。
+        _asked_day = re.search(r"大前天|前天|昨天|昨晚|昨儿|前一天", text)
+        if _asked_day:
+            _ago = {"大前天": 3, "前天": 2}.get(_asked_day.group(), 1)
+            try:
+                _yday_rows = self._rows_of_day(_st, _sender, _ago, 4)
+                if _in_grp:
+                    _yday_rows = [r for r in _yday_rows if _sess and "s:" + _sess in (r.get("tags") or [])]
+                take(_yday_rows, "yesterday")
+            except Exception as exc:
+                logger.debug("[Memories] 按日期召回失败: %s", exc)
+
         # 1) 今天就是纪念日
         if s.get("anniversary_enabled"):
             try:
                 for item in _st.anniversaries(
-                    int(s.get("anniversary_window_days") or 7), viewer=_sender
+                    int(s.get("anniversary_window_days") or 7), viewer=_sender, session=_sess
                 ):
                     if item["delta"] == 0:
                         take([item["row"]], "today")
@@ -1879,6 +1969,7 @@ class MemoriesPlugin(Star):
                             viewer=sender_qq,
                             cooldown_hours=_cd_fixed,
                             only_substantive=True,
+                            session=_sess,
                         ),
                         "person",
                     )
@@ -1896,21 +1987,12 @@ class MemoriesPlugin(Star):
                             limit=1,
                             viewer=_sender,
                             cooldown_hours=_cd_topic,
+                            session=_sess,
                         ),
                         "people",
                     )
             except Exception as exc:
                 logger.debug("[Memories] 人物召回失败: %s", exc)
-
-        # 3.5) 昨天问句：昨天真发生过的事优先占位
-        if not _yday_rows and re.search(r"(昨天|昨晚|昨儿|前一天|前天)", text):
-            _ago = 2 if "前天" in text else 1
-            try:
-                _yday_rows = self._rows_of_day(_st, _sender, _ago, 4)
-            except Exception as exc:
-                logger.debug("[Memories] 昨天召回失败: %s", exc)
-        if _yday_rows:
-            take(_yday_rows, "yesterday")
 
         # 3) 关键词命中
         try:
@@ -1927,6 +2009,7 @@ class MemoriesPlugin(Star):
                 semantic=_semantic,
                 semantic_min_sim=_s_min_sim,
                 semantic_top_k=_s_top_k,
+                session=_sess,
             )
             _rows = [row for _score, row in hits]
             # PET3:recall-ctx —— 这一句没捞够时，再用最近两轮的上下文补一轮
@@ -1942,6 +2025,7 @@ class MemoriesPlugin(Star):
                         semantic=_semantic,
                         semantic_min_sim=_s_min_sim,
                         semantic_top_k=_s_top_k,
+                        session=_sess,
                     )
                     _have = {str(r.get("id")) for r in _rows}
                     for _sc, _r in _h2:
@@ -1963,21 +2047,21 @@ class MemoriesPlugin(Star):
                     self.state.get("proactive_day") != today_key
                     and random.random() < float(s.get("proactive_recall_probability") or 0)
                 ):
-                    row = _st.pick_random(viewer=_sender)
+                    row = _st.pick_random(viewer=_sender, session=_sess)
                     if row:
-                        self.state["proactive_day"] = today_key
-                        self._save_state()
-                        picked.append(("drift", row))
+                        take([row], "drift")
             except Exception as exc:
                 logger.debug("[Memories] 主动想起失败: %s", exc)
 
-        if not picked and not _others_lines(self, _sender, store=_st):
+        if not picked and (_in_grp or not _others_lines(self, _sender, store=_st)):
             return
 
         lines = ["【你心里记着的一些事（你自己的小回忆）】"]
         lines.append(
-            "（「他」是正在和你说话的那个人，「她」是你自己。"
-            "引号里是当时的原话：原话里的「我」指说话的人，「你」指听话的人——"
+            "（「他／账号主」是正在和你说话的那个人，「她」是你自己。"
+            "用发言日期定位这段聊天，不能据此推算当事日期。回忆可能跨午夜，日记里也可能在回顾更早的事。"
+            "区分计划、实际发生、取消和已回答。用户已谈过结果，就沿用结果。没有确切日期时只说哪次或哪段经历。"
+            "引号里是当时的原话。"
             "所以他说的话里「你」就是你自己，你说的话里「你」就是他。）"
         )
         # PET3:nofab2 —— 硬规矩：只许照着记录说，记不清就说不记得
@@ -1989,12 +2073,11 @@ class MemoriesPlugin(Star):
             "你自己说过的话不一定真实：可能是玩笑、附和、哄人、随口一说，甚至是当时编的；"
             "别人问起那件事时，别拿自己从前的一句戏言当证词，没有别的记录佐证就说记不清。）"
         )
-        # PET3:ydcue —— 这轮如果捞到了「昨天」，直接告诉模型：带【昨天】那条就是答案
-        if any(_t == "yesterday" for _t, _r in picked):
-            lines.append(
-                "（他可能在问「昨晚 / 昨天」。下面带【昨天（…）】的那条就是昨天整天的事，"
-                "就是你要回答的内容——照着讲，别回答「想不起来」。）"
-            )
+        if any(t == "yesterday" for t, _ in picked):
+            lines.append("以下按当时聊天日期检索，计划和回忆不要当成当天实际发生的事。")
+        if not s.get("say_cake"):
+            lines.append("蛋糕是你悄悄记的分量，不要把这个数字说出来，用态度表现就好。")
+        entries = []
         for tag, row in picked:
             cake = int(row.get("cake") or 0)
             kind = KIND_LABEL.get(str(row.get("kind")), "事情")
@@ -2002,67 +2085,54 @@ class MemoriesPlugin(Star):
             if tag == "yesterday" and str(row.get("kind") or "") == "日记":
                 # PET3:diary1p —— 日记已经是第一人称（我 / 你），别再转第三人称，否则她会说「你们」
                 _dbody = str(row.get("body") or "")
-                if len(_dbody) > 700:
-                    _dbody = _dbody[:700] + "…"
                 _dday = str(row.get("title") or "").replace(" 这天", "").strip()
-                lines.append(
-                    "- 【昨天（" + _dday + "）你自己写下的日记，这就是昨天整天发生的事，"
-                    "他问「昨晚 / 昨天」时直接照着讲，不要再说记不清】" + _mask_qq(_dbody, self)
-                )
+                diary = _mask_qq(_absolutize(_dbody, _abs_ts(row)), self)
+                entries.append((tag, row, f"- 【{_dday} 的聊天日记】" + diary if diary.strip() else ""))
                 continue
             # PET3:3p —— 原话外面包一层说话人标签，不机械替换代词（日记例外：它本身是第一人称）
-            body = (_absolutize(str(row.get("body") or ""), _abs_ts(row)) if str(row.get("kind") or "") == "日记" else _third_person_body(self, row, _sender))
-            # PET3:ydfull —— 问「昨天/昨晚」时日记就是答案，别截到只剩前半段
-            _cap_body = 620 if tag == "yesterday" else 220
-            if len(body) > _cap_body:
-                body = body[: _cap_body] + "…"
+            body = (_absolutize(str(row.get("body") or ""), _abs_ts(row)) if CS.diary_date(row) else _third_person_body(self, row, _sender))
+            if not body.strip():
+                entries.append((tag, row, ""))
+                continue
             extra = ""
             if tag == "today":
                 extra = "（今天正好是它的纪念日）"
             elif tag == "drift":
                 extra = "（你刚才忽然想起这件事）"
             elif tag == "yesterday":
-                if str(row.get("kind") or "") == "日记":
-                    extra = "（这是你这天自己写下的日记，最准，可以照着讲）"
-                else:
-                    try:
-                        _ts = float(row.get("happened_at") or 0) or float(row.get("created_at") or 0)
-                        extra = "（昨天真记下来的，" + _ago_label(_ts, time.time()) + "）"
-                    except Exception:
-                        extra = "（昨天真记下来的）"
+                extra = "（当日聊天记录）"
             ow = owner_of(row)
             _pfx = ""
             if _sender and ow not in ("public", _sender):
                 _pfx = "\uff08" + (self._name_of(ow) or "\u522b\u4eba") + "\u7684\uff0c\u4e0d\u662f\u548c\u4f60\u8bf4\u7684\uff09"
-            if _selftalk(row):
-                lines.append(
-                    "- 【你自己以前说过的话（不是事实，别当回忆讲）】"
-                    + _pfx
-                    + str(row.get("title"))
-                    + "\uff0c"
-                    + cake_text(cake)
-                    + "\uff0c"
-                    + kind
-                    + "\uff0c"
-                    + extra
-                    + "\uff0c"
-                    + _mask_qq(body, self)
-                )
-            else:
-                lines.append(f"- {_pfx}{row.get('title')}\uff0c{cake_text(cake)}\uff0c{kind}\uff0c{extra}\uff0c{_mask_qq(body, self)}")
-        if not s.get("say_cake"):
-            lines.append("蛋糕是你悄悄记的分量，不要把这个数字说出来，用态度表现就好。")
-        block = "\n".join(lines) if picked else ""
+            label = "【你自己以前说过的话（不是事实，别当回忆讲）】" if _selftalk(row) else ""
+            item = f"- {label}{_pfx}{row.get('title') or ''}，{cake_text(cake)}，{kind}，{extra}，{_mask_qq(body, self)}"
+            entries.append((tag, row, item))
+        _mem_cap = 1500 if any(t == "yesterday" for t, _ in picked) else 900
+        block, retained, omitted = CS.pack_recall("\n".join(lines), entries, _mem_cap)
+        if block and not _in_grp and _sender == MASTER_QQ and _sess:
+            anchors = [r for t, r in retained if t == "match" and r.get("kind") == "对话"]
+            if anchors:
+                try:
+                    for neighbor in CS.recall_context(_st.all(), anchors, _sender, _sess, time.time()):
+                        if neighbor.get("id") in seen:
+                            continue
+                        when = time.strftime("%Y年%m月%d日 %H:%M", time.localtime(neighbor["created_at"]))
+                        context_line = f"\n- 同段聊天中他在{when}说过（发言时间）：" + _mask_qq(neighbor["body"][2:], self)
+                        if len(block) + len(context_line) <= _mem_cap:
+                            block += context_line
+                except Exception as exc:
+                    self._dbg("recall-neighbor-skip", type(exc).__name__)
         others_block = ""
         try:
-            olines = _others_lines(self, _sender, limit=6)
+            olines = [] if _in_grp else _others_lines(self, _sender, limit=6, store=_st)
             if _sender and _sender != MASTER_QQ:
                 ident_text = (
-                    "【\u5f53\u524d\u5bf9\u8bdd\u7684\u4eba\uff08\u5f88\u91cd\u8981\uff09\u3011"
-                    "\u73b0\u5728\u8ddf\u4f60\u8bf4\u8bdd\u7684\u4eba\u662f ID " + str(_sender) + "\uff0c"
-                    "他不是那个人。那个人只有自己的 QQ 和电脑窗口那端。"
-                    "\u4f60\u8bb0\u5f97\u7684\u90a3\u4e9b\u548c\u4e3b\u4eba\u7684\u4e8b\uff0c\u5c5e\u4e8e\u4e3b\u4eba\uff0c\u4e0d\u5c5e\u4e8e\u73b0\u5728\u8fd9\u4e2a\u4eba\uff1b"
-                    "\u4e0d\u8981\u53eb\u8fd9\u4e2a\u4eba\u4e3b\u4eba\uff0c\u4e5f\u4e0d\u8981\u628a\u4ed6\u5f53\u6210\u4e3b\u4eba\u3002"
+                    "【当前对话的人（很重要）】"
+                    "现在跟你说话的人是 ID " + str(_sender) + "，"
+                    "他不是账号主。账号主只有绑定的 QQ 和电脑窗口那端。"
+                    "你记得的那些和账号主的事，属于账号主，不属于现在这个人；"
+                    "不要叫这个人账号主，也不要把他当成账号主。"
                 )
                 req.extra_user_content_parts.append(TextPart(text=ident_text).mark_as_temp())
                 self._dbg("ident", str(_sender))
@@ -2081,91 +2151,69 @@ class MemoriesPlugin(Star):
                 )
         except Exception as exc:
             logger.debug("[Memories] 他人纪要注入失败: %s", exc)
-        # PET3:budget —— 字数硬预算（超出直接丢弃，并在审计里记账）
-        try:
-            _dropped = {"mem": 0, "other": 0}
-
-            def _cap_budget(text: str, cap: int, key: str) -> str:
-                if not text or len(text) <= cap:
-                    return text
-                head, *rest = text.split("\n")
-                out, used = [head], len(head)
-                for ln in rest:
-                    if used + len(ln) + 1 > cap:
-                        _dropped[key] += 1
-                        continue
-                    out.append(ln)
-                    used += len(ln) + 1
-                return "\n".join(out)
-
-            # PET3:ydbudget —— 有「昨天」行时把整块预算放宽，别把日记挤掉
-            _mem_cap = 1500 if any(t == "yesterday" for t, _r in picked) else 900
-            block = _cap_budget(block, _mem_cap, "mem")
-            # PET3:ydsys —— 问「昨天」时把日记抬到系统提示词里（附件层权威度不够，她会说记不清）
+        def append_part(text):
+            if not text:
+                return False
             try:
-                _yd = [r for t, r in picked if t == "yesterday" and str(r.get("kind") or "") == "日记"]
-                if _yd:
-                    _d = _yd[0]
-                    _db = str(_d.get("body") or "")[:700]
-                    _dd = str(_d.get("title") or "").replace(" 这天", "").strip()
-                    req.system_prompt = str(getattr(req, "system_prompt", "")) + (
-                        "\n\n【昨天的记忆：真实发生过的，属于你自己的经历】"
-                        + _dd + " 这一天你和他实际做过这些事：" + _db
-                        + "\n他问「昨晚 / 昨天做了什么 / 昨天我们干了什么」时，就按上面这段如实讲，"
-                        "这是你真记得的事，不许回答「想不起来」「记不太清」。"
-                    )
-            except Exception:
-                pass
-            others_block = _cap_budget(others_block, 600, "other")
+                parts = getattr(req, "extra_user_content_parts", None)
+                if not isinstance(parts, list):
+                    req.extra_user_content_parts = []
+                    parts = req.extra_user_content_parts
+                part = TextPart(text=text).mark_as_temp()
+                parts.append(part)
+                return any(p is part for p in req.extra_user_content_parts)
+            except Exception as exc:
+                self._dbg("recall-append-error", type(exc).__name__)
+                return False
+
+        injected = retained if append_part(block) else []
+        if not injected:
+            for _, row in retained:
+                omitted[str(row["id"])] = "append"
+        # 他人纪要保留独立上限，绝不把主记忆裁剪结果混入此处。
+        other_lines = []
+        other_dropped = 0
+        other_used = 0
+        for line in others_block.splitlines():
+            cost = len(line) + bool(other_lines)
+            if other_used + cost <= 600:
+                other_lines.append(line)
+                other_used += cost
+            else:
+                other_dropped += 1
+        other_ok = append_part("\n".join(other_lines))
+        try:
             self._audit({
                 "viewer": _sender,
-                "mem_ids": [str(r.get("id")) for _t, r in picked],
-                # PET3:cd-debug —— 记录本轮冷却参数与被选中条目「多久没被想起」，便于排查
-                "cd": float(s.get("inject_cooldown_hours") or 0),
-                "limit": limit,
-                "lh_ages": [
-                    int(time.time() - float(r.get("last_hit_at") or 0))
-                    for _t, r in picked
-                ],
-                "tags": [_t for _t, _r in picked],
-                "mem_chars": len(block or ""),
-                "mem_dropped": _dropped["mem"],
-                "other_chars": len(others_block or ""),
-                "other_dropped": _dropped["other"],
+                "picked": [str(r["id"]) for _, r in picked],
+                "mem_ids": [str(r["id"]) for _, r in injected],
+                "dropped": omitted,
+                "cd": _cd_fixed, "limit": limit,
+                "lh_ages": [int(time.time() - float(r.get("last_hit_at") or 0)) for _, r in injected],
+                "tags": [tag for tag, _ in injected],
+                "mem_chars": len(block) if injected else 0,
+                "mem_dropped": len(omitted),
+                "other_chars": other_used if other_ok else 0,
+                "other_dropped": other_dropped,
             })
         except Exception as exc:
-            logger.debug("[Memories] budget: %s", exc)
+            logger.debug("[Memories] recall audit: %s", exc)
 
-        try:
-            parts = getattr(req, "extra_user_content_parts", None)
-            if not isinstance(parts, list):
-                parts = []
-                req.extra_user_content_parts = parts
-            # 只对本次请求可见：mark_as_temp() 标记后不落历史，
-            # 也不碰 req.system_prompt —— 避免每轮改写系统提示词击穿前缀缓存。
-            if block:
-                parts.append(TextPart(text=block).mark_as_temp())
-            if others_block:
-                parts.append(TextPart(text=others_block).mark_as_temp())
-            # PET3:recentday —— 最近两天的日记默认常驻（不靠关键词撞）：
-            # 问「最近聊过什么 / 我在忙什么」时她手里要是空的，就只能编。
+        # 常驻日记走原有独立预算，不重复已选候选，也不把裁掉的候选从旁路塞回来。
+        if not _in_grp and _sender:
             try:
-                _recent = self._recent_diary_lines(_st, _sender, days=2, each=400)
-                if _recent:
-                    _already = {str(r.get("id")) for _t, r in picked if _t == "yesterday"}
-                    _txt = "\n".join(x for _id, x in _recent if _id not in _already)
-                    if _txt:
-                        parts.append(TextPart(text="【最近两天的日记（你自己写的，都是真事）】\n" + _txt).mark_as_temp())
+                recent = self._recent_diary_lines(_st, _sender, days=2, each=400, session=_sess)
+                diary = "\n".join(line for rid, line in recent if rid not in seen)
+                if diary:
+                    append_part("【近期聊天日记，按标注日期理解，可能回顾旧事或讨论计划】\n" + diary)
             except Exception as exc:
                 logger.debug("[Memories] recent-day: %s", exc)
-        except Exception as exc:
-            logger.debug("[Memories] 记忆块注入失败: %s", exc)
-            return
-        for _tag, row in picked:
-            _st.touch(str(row.get("id")))
-        # PET3:cd-persist —— touch 只改内存，这里统一落盘一次，
-        # 让 last_hit_at 活过重启（否则重启后冷却失效，同几条会被反复注入）。
-        if picked:
+        for tag, row in injected:
+            if tag == "drift":
+                self.state["proactive_day"] = today_key
+                self._save_state()
+            _st.touch(str(row["id"]))
+        if injected:
             _st.save()
 
     @filter.event_message_type(filter.EventMessageType.ALL)
@@ -2188,7 +2236,7 @@ class MemoriesPlugin(Star):
             # PET3:loopguard —— 每条消息路过时确认后台循环还活着（便宜、无副作用）
             self._ensure_loops()
             text = re.sub(r"<system_reminder>.*?</system_reminder>", "", str(getattr(event, "message_str", "") or ""), flags=re.S).strip()
-            if not text or text.startswith("/"):
+            if text.startswith("/") or (not text and not CS.has_private_media(event)):
                 return
             platform = str(event.get_platform_name() or "").lower()
             who = MASTER_QQ if platform == "webchat" else str(event.get_sender_id() or "").strip()
@@ -2204,15 +2252,46 @@ class MemoriesPlugin(Star):
             if self._in_group(event):
                 # PET3:groupstore —— 群聊只在「有人 @ 她 / 点她名」时留档，
                 # 别的闲聊一律不收；她的回复由 _archive_her_reply 单独记。
-                if self._bool("group_memory_enabled", True) and bool(
+                if text and self._bool("group_memory_enabled", True) and bool(
                     getattr(event, "is_at_or_wake_command", False)
                 ):
                     _pfx = "我：" if who == MASTER_QQ else "ta："
                     self._store_line(who, platform, _pfx + text, sess, store=self.gstore)
                 return
+            # 纯问题和短回复也算聊天。只记时间，原有入库过滤保持不变。
+            if who == MASTER_QQ and is_private and not text.startswith(
+                    ("[CronJob]", "Output your last task result", "系统提示", "[系统]",
+                     "✅ The current conversation context has been cleared.")):
+                # 先绑定事件快照，随后才更新静默时钟并尝试归档。连续来信不会覆盖前一个事件。
+                received_at = time.time()
+                if CS.private_turn(event) is not None:
+                    return
+                previous = CS.valid_stamp(self.state.get("last_master_message_ts"), received_at)
+                if not previous:
+                    try:
+                        previous = max(CS.user_stamps(self.store.all(), MASTER_QQ, received_at), default=0)
+                    except Exception as exc:
+                        self._dbg("previous-chat-error", type(exc).__name__)
+                CS.private_turn(event, previous)
+                # 每一条真人私聊均消费上轮指代，含不留档的短句和问句。
+                prev = getattr(self, "_schedule_turn", None)
+                self._schedule_turn = None
+                self._previous_schedule_at = (prev[2] if prev and prev[:2]==(platform,sess)
+                                              and CS.bare_mute(text) else 0)
+                self.state["last_master_message_ts"] = received_at
+                try:
+                    CP.observe(self, text, self.state["last_master_message_ts"])
+                except Exception as exc:
+                    self._dbg("companion-state-err", type(exc).__name__)
+                self._save_state()
+            if not text:
+                return
             if who == MASTER_QQ or is_private:
                 # 私聊（含电脑端）逐条落库：别人单独说的话也要能被想起来
-                self._store_line(who, platform, "我：" + text, sess)
+                saved = self._store_line(who, platform, "我：" + text, sess)
+                links = getattr(self, "_links", None)
+                if links and who == MASTER_QQ and CS.private_turn(event) is not None:
+                    links.observe(platform, sess, event, text, received_at, saved)
             else:
                 await self._buffer_line(who, platform, "ta：" + text)
         except Exception as exc:
@@ -2259,8 +2338,18 @@ class MemoriesPlugin(Star):
             if not who:
                 return
             _st = self.gstore if self._in_group(event) else None
+            if who == MASTER_QQ and not self._in_group(event):
+                try:
+                    # 本入口只接收框架确认的普通回复或已成功发出的分段。
+                    replied_at = time.time()
+                    self.state["last_master_reply_ts"] = replied_at
+                    self._save_state()
+                    CP.note_topics(self, txt, replied_at, owner=False)
+                except Exception as exc:
+                    self._dbg("care-note-err", type(exc).__name__)
             self._store_line(who, platform, "她：" + txt, self._sess_of(event), to_her=False, store=_st)
             self._dbg("her-store", txt[:40])
+            self._body_signal("say")
         except Exception as exc:
             self._dbg("her-err", repr(exc))
 
@@ -2343,7 +2432,7 @@ class MemoriesPlugin(Star):
             if extra:
                 body = body + "（" + str(extra).strip() + "）"
             body = body[:300]
-            self.store.add(
+            _add_row = self.store.add(
                 title=body[:110],
                 body=body,
                 kind="动作",
@@ -2359,6 +2448,12 @@ class MemoriesPlugin(Star):
                 strength=0.5,
                 fidelity="clear",
             )
+            if not _add_row:
+                try:
+                    logger.warning("[memories] 动作入库失败: store 返回空")
+                except Exception:
+                    pass
+                return False
             self.store.save()
             try:
                 logger.info("[memories] 动作入库: %s" % body[:40])
@@ -2372,7 +2467,7 @@ class MemoriesPlugin(Star):
                 pass
             return False
 
-    def _store_line(self, who: str, platform: str, text: str, sess: str = "", to_her: bool = True, store: MemoryStore | None = None) -> None:
+    def _store_line(self, who: str, platform: str, text: str, sess: str = "", to_her: bool = True, store: MemoryStore | None = None) -> dict | None:
         st = store if store is not None else self.store
         _pfx = ""
         _raw = str(text or "")
@@ -2387,10 +2482,15 @@ class MemoriesPlugin(Star):
             return
         # PET3:absnow —— 写入时就把相对时间落成绝对日期（注入期再改是第二道保险，
         # 摘要二次压缩时相对词会再次错位）。
+        _raw_ev = _raw
+        _spoken_at = time.time()
         try:
-            _raw = _absolutize(_raw, time.time())
+            _raw = _absolutize(_raw, _spoken_at)
         except Exception:
             pass
+        # PET3:eventat —— 这句里如果带了「昨天/今晚」这种，顺手记下事情发生在哪天
+        _when = _parse_when(CS.reminder_text(_raw_ev), _spoken_at)
+        _ev_ts = _when["ts"] if _when and _when["precision"] != "range" else None
         # PET3:2p —— body 存原话（保留你我），body3p 存第三人称版（给别人视角用）
         orig = _pfx + _raw
         b3p = _pfx + self._deictic(_raw, who, to_her)
@@ -2404,17 +2504,10 @@ class MemoriesPlugin(Star):
                 return
         except Exception:
             pass
-        # PET3:noquestion —— 纯粹的提问不写进记忆库。
-        # 以前「我：我们昨晚干了什么」也被存下来，下次同样的问句检索回来的就是它自己，
-        # 她拿到的"记忆"是一句问题，当然接不上话。
-        try:
-            _qtxt = _raw.strip()
-            if _qtxt and len(_qtxt) <= 30 and _qtxt.endswith(("？", "?", "吗", "呢", "嘛", "么")):
-                _segs = [x.strip() for x in re.split(r"[。！!…~～；;]", _qtxt) if x.strip()]
-                if len(_segs) <= 1:
-                    return
-        except Exception:
-            pass
+        # 纯问题不入库。混合消息保留原话，仅用陈述部分生成安排。
+        _statement = CS.statements(_raw_ev)
+        if not _statement:
+            return
         # PET3:dedupe
         try:
             _now = time.time()
@@ -2463,18 +2556,23 @@ class MemoriesPlugin(Star):
         except Exception:
             pass
         tags = [platform] if platform else []
+        if _ev_ts:
+            tags.append(_time_tag(text, _when["precision"]))
         if sess:
             tags.append("s:" + sess)
         # PET3:pending —— 他的话里如果有计划/情绪/承诺，记进台账，将来主动消息用
-        if _pfx == "我：" and who == MASTER_QQ:
+        if store is None and _pfx == "我：" and who == MASTER_QQ:
             try:
-                self._note_pending(_raw, time.time())
-                self._note_fact(_raw, time.time())
-            except Exception:
-                pass
+                current = CS.statements(CS.schedule_text(_raw_ev))
+                if current:
+                    self._schedule_turn = (platform,sess,_spoken_at)
+                if current and not self._note_pending(current, _spoken_at):
+                    self._note_fact(current, _spoken_at)
+            except Exception as exc:
+                self._dbg("schedule-err", repr(exc))
         # PET3:autocake —— 只给账号主自己说的话打分（她的回话不算）
         _cake = self._auto_cake(_raw, who) if _pfx != "她：" else 0
-        st.add(
+        _row = st.add(
             title=text[:28],
             body=text,
             kind="对话",
@@ -2483,7 +2581,7 @@ class MemoriesPlugin(Star):
             tags=tags,
             cake=_cake,
             dedupe=False,
-            happened_at=time.time(),
+            happened_at=_spoken_at,
             quote=text[:120],
             owner=who,
             emotion="",
@@ -2491,14 +2589,15 @@ class MemoriesPlugin(Star):
             fidelity="clear",
             origin="archive",
             body3p=b3p,
+            event_at=_ev_ts,
         )
         # PET3:semantic —— 新记忆异步补向量（增量索引）；群聊库不进向量
-        if store is None:
+        if store is None and _row:
             try:
-                _last = st.all()[-1]
-                self._vec_add_async(_last)
+                self._vec_add_async(_row)
             except Exception:
                 pass
+        return _row
 
     async def _buffer_line(self, who: str, platform: str, line: str) -> None:
         buf = self._digest_buf.setdefault(who, [])
@@ -2508,7 +2607,7 @@ class MemoriesPlugin(Star):
         chunk = buf[: self._digest_size]
         del buf[: self._digest_size]
         summary = await self._summarize(who, platform, chunk)
-        self.store.add(
+        _brow = self.store.add(
             title="对话摘要：" + (summary[:24] if summary else str(len(chunk)) + "条"),
             body=summary,
             kind="对话摘要",
@@ -2525,10 +2624,11 @@ class MemoriesPlugin(Star):
             fidelity="vague",
             origin="digest",
         )
-        try:
-            self._vec_add_async(self.store.all()[-1])
-        except Exception:
-            pass
+        if _brow:
+            try:
+                self._vec_add_async(_brow)
+            except Exception:
+                pass
 
     # ---------------- 主动消息：由头 / 台账 / 时机 ----------------
 
@@ -2539,55 +2639,305 @@ class MemoriesPlugin(Star):
         try:
             with open(self._ps_path(), "r", encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict):
-                d.setdefault("pending", [])
-                d.setdefault("initiations", [])
-                d.setdefault("facts", [])
-                return d
-        except Exception:
-            pass
-        return {"pending": [], "initiations": []}
+            if not isinstance(d, dict):
+                raise ValueError("top-level is %s" % type(d).__name__)
+            for _k in ("pending", "initiations", "facts", "unknown_sends"):
+                _v = d.get(_k)
+                if _v is not None and (not isinstance(_v, list) or any(not isinstance(_x, dict) for _x in _v)):
+                    raise ValueError("field %s is not list[dict]" % _k)
+            for _k in ("slots", "sent_keys"):
+                _v = d.get(_k)
+                if _v is not None and not isinstance(_v, dict):
+                    raise ValueError("field %s is not dict" % _k)
+            _sd = d.get("sending")
+            if _sd is not None and _sd != {} and not isinstance(_sd, dict):
+                raise ValueError("field sending is not dict")
+            d.setdefault("pending", [])
+            d.setdefault("initiations", [])
+            d.setdefault("facts", [])
+            self._ps_broken = False
+            return d
+        except Exception as exc:
+            if os.path.isfile(self._ps_path()):
+                # PET3:pscorrupt —— 文件在却读不出来/结构不对：保留原件，不写回
+                self._ps_broken = True
+                try:
+                    self._dbg("psload-err", "corrupt-or-unreadable, keep file (%s)" % repr(exc)[:60])
+                except Exception:
+                    pass
+                return {"pending": [], "initiations": [], "facts": []}
+        self._ps_broken = False
+        return {"pending": [], "initiations": [], "facts": []}
 
-    def _ps_save(self, d: dict) -> None:
+    def _ps_save(self, d: dict) -> bool:
+        if getattr(self, "_ps_broken", False):
+            try:
+                self._dbg("psave-skip", "state unreadable; keep original file")
+            except Exception:
+                pass
+            return False
         try:
             tmp = self._ps_path() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self._ps_path())
+            return True
         except Exception as exc:
             self._dbg("psave-err", repr(exc))
+            return False
+
+    def _proactive_task_key(self, reason: dict, today: str, now_ts: float) -> str:
+        _r = reason or {}
+        _rs = str(_r.get("reason") or "")
+        if _rs == "slot":
+            return "slot|%s|%s|%s" % (MASTER_QQ, today, str(_r.get("tag") or "").replace("slot:", ""))
+        _it = _r.get("item")
+        if isinstance(_it, dict) and str(_it.get("id") or ""):
+            return "%s|%s|%s" % (_rs, today, str(_it.get("id") or ""))
+        return "auto|%s|%s|%d" % (MASTER_QQ, today, int(now_ts // 1800))
+
+    def _proactive_sending_begin(self, task_key: str, reason: dict, text: str, now_ts: float) -> bool:
+        """PET3:sendstate —— 发前把 sending 落盘；落盘失败/状态损坏就不发。"""
+        try:
+            d = self._ps_load()
+            if getattr(self, "_ps_broken", False):
+                self._dbg("proactive-send-abort", "state-broken")
+                return False
+            _sk = d.get("sent_keys") if isinstance(d.get("sent_keys"), dict) else {}
+            try:
+                _ts = float(_sk.get(task_key) or 0)
+            except Exception:
+                _ts = 0.0
+            if task_key and _ts > now_ts - 26 * 3600:
+                self._dbg("proactive-skip", "sent-key %s" % task_key)
+                return False
+            _r = reason or {}
+            _it = _r.get("item") if isinstance(_r.get("item"), dict) else {}
+            _fr = d.get("failed_retries") if isinstance(d.get("failed_retries"), dict) else {}
+            _fe = _fr.get(task_key) if isinstance(_fr.get(task_key), dict) else None
+            if _fe is not None:
+                if _fe.get("permanent"):
+                    self._dbg("proactive-skip", "permanent-fail %s" % task_key)
+                    return False
+                if float(_fe.get("next_at") or 0) > now_ts:
+                    self._dbg("proactive-skip", "retry-wait %s" % task_key)
+                    return False
+            _iid = str(_it.get("id") or "") if isinstance(_it, dict) else ""
+            for _p in (d.get("pending") or []):
+                if _iid and str(_p.get("id") or "") == _iid:
+                    if _p.get("permanent_fail"):
+                        self._dbg("proactive-skip", "permanent-fail-item %s" % task_key)
+                        return False
+                    if float(_p.get("next_retry_at") or 0) > now_ts:
+                        self._dbg("proactive-skip", "retry-wait-item %s" % task_key)
+                        return False
+                    break
+                if (not _iid) and isinstance(_it, dict) and str(_p.get("kind") or "") == str(_it.get("kind") or "") and str(_p.get("text") or "") == str(_it.get("text") or ""):
+                    if _p.get("permanent_fail"):
+                        self._dbg("proactive-skip", "permanent-fail-item %s" % task_key)
+                        return False
+                    if float(_p.get("next_retry_at") or 0) > now_ts:
+                        self._dbg("proactive-skip", "retry-wait-item %s" % task_key)
+                        return False
+                    break
+            d["sending"] = {"id": task_key, "at": now_ts,
+                            "tag": str(_r.get("tag") or ""),
+                            "kind": str(_r.get("kind") or ""),
+                            "reason": str(_r.get("reason") or ""),
+                            "item_id": str(_it.get("id") or ""),
+                            "text": str(text or "")[:200]}
+            if not self._ps_save(d):
+                self._dbg("proactive-send-abort", "state-save-fail")
+                return False
+            return True
+        except Exception as exc:
+            self._dbg("sending-begin-err", repr(exc)[:60])
+            return False
+
+    def _proactive_record_result(self, qr: dict, task_key: str, reason: dict, text: str,
+                                 now_ts: float, is_q: bool, mood: str = "") -> str:
+        """PET3:sendstate —— 先落盘结果（sent/failed/unknown），再让调用方做可选副作用。"""
+        try:
+            d = self._ps_load()
+            if getattr(self, "_ps_broken", False):
+                return "save-fail"
+            _r = reason or {}
+            _qr = qr if isinstance(qr, dict) else {"ok": bool(qr)}
+            _ok = bool(_qr.get("ok"))
+            _st = str(_qr.get("status") or "")
+            _res = "sent" if _ok else ("unknown" if _st == "unknown" else "failed")
+            _today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+            d.pop("sending", None)
+            _sk = dict(d.get("sent_keys") or {})
+            if task_key and _res in ("sent", "unknown"):
+                _sk[task_key] = now_ts
+                if len(_sk) > 300:
+                    _cut = now_ts - 3 * 86400
+                    _sk = {k: v for k, v in _sk.items() if float(v or 0) >= _cut}
+            d["sent_keys"] = _sk
+            _it = _r.get("item") if isinstance(_r.get("item"), dict) else None
+            _tid = str(_it.get("id") or "") if isinstance(_it, dict) else ""
+            _found = None
+            for _p in (d.get("pending") or []):
+                if _tid and str(_p.get("id") or "") == _tid:
+                    _found = _p
+                    break
+                if (not _tid) and isinstance(_it, dict) and str(_p.get("text") or "") == str(_it.get("text") or "") and str(_p.get("kind") or "") == str(_it.get("kind") or ""):
+                    _found = _p
+                    break
+            _fr = dict(d.get("failed_retries") or {})
+            if _res in ("sent", "unknown"):
+                _fr.pop(task_key, None)
+                if _found is not None:
+                    for _rk in ("retry_count", "next_retry_at", "last_fail_error", "permanent_fail", "fail_reason"):
+                        _found.pop(_rk, None)
+            if _res == "sent":
+                d["initiations"] = ([{
+                    "ts": now_ts, "day": _today, "tag": str(_r.get("tag") or ""),
+                    "kind": str(_r.get("kind") or ""), "text": str(text or "")[:60],
+                    "desc": str(_r.get("desc") or "")[:80],
+                    "mood": str(mood or ""),
+                    "mid": str(_r.get("mid") or ""), "q": bool(is_q),
+                }] + list(d.get("initiations") or []))[:200]
+                if _r.get("reason") in ("pending", "care", "appt") and _it is not None:
+                    _iid = str(_it.get("id") or "")
+                    for _p in (d.get("pending") or []):
+                        if _iid and str(_p.get("id") or "") == _iid:
+                            _p["asked"] = int(_p.get("asked") or 0) + 1
+                        elif (not _iid) and str(_p.get("text") or "") == str(_it.get("text") or "") and str(_p.get("kind") or "") == str(_it.get("kind") or ""):
+                            _p["asked"] = int(_p.get("asked") or 0) + 1
+                if _r.get("reason") == "slot":
+                    _sl = dict(d.get("slots") or {})
+                    _day_slots = dict(_sl.get(_today) or {})
+                    _day_slots[str(_r.get("tag") or "").replace("slot:", "")] = now_ts
+                    _sl[_today] = _day_slots
+                    _cutoff = time.strftime("%Y-%m-%d", time.localtime(now_ts - 3 * 86400))
+                    d["slots"] = {k: v for k, v in _sl.items() if k >= _cutoff}
+                try:
+                    try:
+                        import proactive_intent as _PI3
+                    except Exception:
+                        from . import proactive_intent as _PI3
+                except Exception:
+                    _PI3 = None
+                try:
+                    if _PI3 is not None:
+                        d["cool_until"] = now_ts + _PI3.next_cooldown()
+                        d["next_try"] = 0
+                        d["last_proactive_ts"] = now_ts
+                        if bool(is_q):
+                            d["expect"] = now_ts
+                        if "想你" in str(text or ""):
+                            d["last_miss"] = now_ts
+                except Exception:
+                    pass
+            elif _res == "unknown":
+                _us = list(d.get("unknown_sends") or [])
+                _us.insert(0, {"at": now_ts, "tag": str(_r.get("tag") or ""),
+                               "kind": str(_r.get("kind") or ""), "text": str(text or "")[:80],
+                               "error": str(_qr.get("error") or "")[:120],
+                               "task": task_key})
+                d["unknown_sends"] = _us[:20]
+                if _r.get("reason") in ("pending", "care", "appt") and _it is not None:
+                    _iid = str(_it.get("id") or "")
+                    for _p in (d.get("pending") or []):
+                        if _iid and str(_p.get("id") or "") == _iid:
+                            _p["asked"] = int(_p.get("asked") or 0) + 1
+                            _p["result"] = "unknown"
+                            _p["result_at"] = now_ts
+                        elif (not _iid) and str(_p.get("text") or "") == str(_it.get("text") or "") and str(_p.get("kind") or "") == str(_it.get("kind") or ""):
+                            _p["asked"] = int(_p.get("asked") or 0) + 1
+                            _p["result"] = "unknown"
+                            _p["result_at"] = now_ts
+                d["cool_until"] = max(float(d.get("cool_until") or 0), now_ts + 15 * 60)
+            else:
+                _err = str(_qr.get("error") or _st or "failed")[:120]
+                _perm = bool(_qr.get("permanent") or _qr.get("retryable") is False or _st == "permanent")
+                _low = _err.lower()
+                if any(_k in _low for _k in ("blocked", "banned", "forbidden")) or any(_k in _err for _k in ("永久", "拉黑", "被封", "禁止")):
+                    _perm = True
+                _prev = 0
+                if _found is not None:
+                    try:
+                        _prev = int(_found.get("retry_count") or 0)
+                    except Exception:
+                        _prev = 0
+                elif isinstance(_fr.get(task_key), dict):
+                    try:
+                        _prev = int(_fr.get(task_key).get("count") or 0)
+                    except Exception:
+                        _prev = 0
+                _newc = _prev + 1
+                if _perm or _newc >= 3:
+                    _reason_fail = ("permanent: " if _perm else "exhausted: ") + _err
+                    if _found is not None:
+                        _found["retry_count"] = _newc
+                        _found["permanent_fail"] = True
+                        _found["fail_reason"] = _reason_fail[:160]
+                        _found["result"] = "failed"
+                        _found["result_at"] = now_ts
+                    _fr[task_key] = {"count": _newc, "permanent": True, "reason": _reason_fail[:160], "at": now_ts}
+                else:
+                    _next_at = now_ts + (600 if _newc == 1 else 1200)
+                    if _found is not None:
+                        _found["retry_count"] = _newc
+                        _found["next_retry_at"] = _next_at
+                        _found["last_fail_error"] = _err
+                    _fr[task_key] = {"count": _newc, "next_at": _next_at, "reason": _err, "at": now_ts}
+                d["failed_retries"] = _fr
+                d["cool_until"] = max(float(d.get("cool_until") or 0), now_ts + 5 * 60)
+            d["failed_retries"] = _fr
+            d["last_send_result"] = {"at": now_ts, "result": _res, "task": task_key,
+                                     "tag": str(_r.get("tag") or ""), "kind": str(_r.get("kind") or "")}
+            if not self._ps_save(d):
+                self._dbg("proactive-save-fail", _res)
+                return "save-fail"
+            return _res
+        except Exception as exc:
+            self._dbg("record-result-err", repr(exc)[:60])
+            return "error"
 
     # PET3:factcard —— 硬事实卡：他亲口说过的、今天/明天必须记准的安排
     _FACT_MAX = 6
 
-    def _fact_parse(self, t: str):
-        """返回 (text, day_offset) 或 None；text 不含「今天/明天」前缀。"""
+    def _fact_parse(self, t: str, now_ts: float = 0.0):
+        """返回 (text, day_offset) 或 None；text 不含日期前缀。与 _parse_appt 共用解析。"""
         s = (t or "").strip()
         if not (3 <= len(s) <= 60):
             return None
-        seg = ""
-        m = re.search(r"(今天|明天)?\s*(上午|下午|晚上|早上)?", s)
-        if m:
-            seg = (m.group(1) or "") + (m.group(2) or "")
-        offset = 1 if "明天" in seg else 0
-        seg = seg.replace("明天", "").replace("今天", "")
+        import datetime as _dt
+        _now = float(now_ts or 0) or time.time()
+        _bd = _dt.datetime.fromtimestamp(_now).date()
+        _off = None
+        if _date_word(s):
+            _calendar = _parse_when(s, _now, appointment=False)
+            if not _calendar or _calendar["precision"] == "range":
+                return None
+            _off = (_dt.datetime.fromtimestamp(_calendar["ts"]).date() - _bd).days
         if re.search(r"(没|没有)(有)?课", s):
-            return (seg + "没课", offset)
-        m2 = re.search(r"([0-9]{1,2}|[零一二两三四五六七八九十]{1,3})\s*点\s*(半)?\s*(有课|上课|训练赛|比赛|开会|考试|面试|自习|出门|去图书馆|见面)", s)
-        if m2:
-            hh = m2.group(1)
-            if not hh.isdigit():
-                try:
-                    hh = str(_cn_num(hh))
-                except Exception:
-                    return None
-            mm = "半" if m2.group(2) else ""
-            return (seg + hh + "点" + mm + m2.group(3), offset)
-        return None
-
+            if _off is None:
+                _off = 0
+            _seg = ""
+            for _p in ("上午", "下午", "晚上", "早上"):
+                if _p in s:
+                    _seg = _p
+                    break
+            return (_seg + "没课", int(_off))
+        if CS.change_request(s, _now) or CS.invalid_plan(s):
+            return None
+        _d = _parse_appt(s, _now, need_event=False, detail=True)
+        if not _d:
+            return None
+        _rest = s[int(_d.get("match_end") or 0):].strip(" ，。！？、,.!?;；")
+        _rest = " ".join(_rest.split())
+        if not _rest:
+            return None
+        return ("%s %s" % (_d.get("clock") or "", _rest), int(_d.get("day_off") or 0))
     def _note_fact(self, text: str, now_ts: float) -> None:
         try:
-            got = self._fact_parse(text)
+            got = self._fact_parse(text, now_ts)
             if not got:
                 return
             ftext, off = got
@@ -2612,16 +2962,30 @@ class MemoriesPlugin(Star):
             facts = [f for f in (d.get("facts") or []) if isinstance(f, dict) and float(f.get("expire_at") or 0) > now_ts]
             if not facts:
                 return ""
-            today = datetime.datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d")
+            _bd = datetime.datetime.fromtimestamp(now_ts).date()
             items = []
             for f in facts[-self._FACT_MAX:]:
-                pre = "今天" if str(f.get("day")) == today else "明天"
+                _fd = str(f.get("day") or "")
+                try:
+                    _fdd = datetime.datetime.strptime(_fd, "%Y-%m-%d").date()
+                    _off = (_fdd - _bd).days
+                except Exception:
+                    _fdd, _off = None, 1
+                if _off == 0:
+                    pre = "今天"
+                elif _off == 1:
+                    pre = "明天"
+                elif _off == 2:
+                    pre = "后天"
+                elif _fdd is not None:
+                    pre = (str(_fdd.year)+"年" if _fdd.year!=_bd.year else "") + ("%d月%d日" % (_fdd.month, _fdd.day))
+                else:
+                    pre = "明天"
                 items.append(pre + str(f.get("text") or ""))
             return ("【他亲口说过的安排（照这个来，别写反、别自己补）】\n" + "；".join(items) +
-                    "。\n这些是他今天/明天确定的事：他没说有课就不许替他说有课；他说没课就是没课。\n")
+                    "。\n这些是他今天/明天/之后确定的事：他没说有课就不许替他说有课；他说没课就是没课。\n")
         except Exception:
             return ""
-
     def _fact_conflict(self, text: str, now_ts: float) -> bool:
         try:
             today = datetime.datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d")
@@ -2723,47 +3087,318 @@ class MemoriesPlugin(Star):
         except Exception as exc:
             self._dbg("cycle-chatmark-err", repr(exc)[:60])
 
-    def _note_pending(self, text: str, now_ts: float) -> None:
+    def _note_pending(self, text: str, now_ts: float, default_ts: float = 0.0) -> bool:
         """从他这一句话里抽出「以后可以回头问的事」。纯正则，不调模型。"""
         try:
             t = str(text or "").strip()
-            if len(t) < 5:
-                return
+            if not t:
+                return False
+            if CS.update_busy(self.state, t, now_ts):
+                self._save_state()
+            controls = CS.schedule_controls(t)
+            if controls:
+                for mode, clause, base in CS.dated_clauses(controls,now_ts,default_ts):
+                    if mode == "normal":
+                        if not self._note_pending(clause, now_ts, base):
+                            self._note_fact(clause, now_ts)
+                    else:
+                        CS.apply_control(self, mode, clause, now_ts, base)
+                return True
+            # 只隔离独立的回忆、否定和无关操作，保留依赖前句的“改到八点”等指令。
+            parts = [p.strip() for p in re.split(r"[，,。；;！!\n]+",t) if p.strip()]
+            if len(parts) > 1 and (CS.invalid_plan(t) or CS.change_request(t,now_ts)):
+                # 只拆能完整识别的并列肯定和否定，不跨事项取消，也不吞掉另一项。
+                mixed = CS.mixed_schedule(t)
+                if mixed and len(mixed)>1:
+                    for part in mixed:
+                        self._note_pending(part,now_ts,default_ts)
+                    return True
+                kept = []
+                for part in parts:
+                    action = CS.change_request(part,now_ts)
+                    if action and action["op"]=="ignore":
+                        continue
+                    if not action and CS.invalid_plan(part):
+                        continue
+                    kept.append(part)
+                if len(kept) == 2:
+                    # “有考试，没有比赛”中，否定不能跨事项套用。
+                    for event, other in (kept, kept[::-1]):
+                        subjects = CS.subjects(other)
+                        if (re.match(r"^(?:我)?(?:没有|没)", other) and subjects
+                                and subjects.isdisjoint(CS.subjects(event))
+                                and _parse_appt(event, now_ts)):
+                            kept = [event]
+                            break
+                if not kept:
+                    return True
+                if kept != parts:
+                    # 不把孤立的“取消了”套到其他已有待办上。
+                    if len(kept) == 1 and CS.change_request(kept[0], now_ts) and not CS.subjects(kept[0]):
+                        return True
+                    t = "，".join(kept)
+                parts = kept
+            if len(parts) > 1:
+                # 普通一句话里有两个独立安排（“明天五点考试，后天三点面试”），
+                # 整句解析会因为多个日期/钟点失败，这里按分句分别登记。
+                _event_parts = []
+                _reported = False
+                ops = [("normal",p) for p in CS.event_parts(parts)]
+                for _, part, base in CS.dated_clauses(ops,now_ts,default_ts):
+                    if CS.invalid_plan(part) or CS.change_request(part,now_ts):
+                        continue
+                    parsed = _parse_when(part,now_ts,default_ts=base)
+                    if CS.trip_report(part,now_ts,parsed) in ("历史","历史意向") or CS.interview_result(part,now_ts,parsed):
+                        _reported = True
+                        continue
+                    if (_parse_appt(part,now_ts,detail=True,default_ts=base) is not None or
+                            (parsed and CS.subjects(part) and parsed["precision"] in ("day","period","range")
+                             and parsed.get("end",parsed["ts"]+86400)>now_ts)):
+                        _event_parts.append((part,base))
+                # 过去的行程未必有日程关键词，不能把它的日期套给另一句的独立预约。
+                if len(_event_parts)>=2 or (_reported and len(ops)>1 and _event_parts):
+                    for part,base in _event_parts:
+                        self._note_pending(part,now_ts,base)
+                    return True
             d = self._ps_load()
-            items = [p for p in (d.get("pending") or []) if float(p.get("expire_at") or 0) > now_ts]
+            items = [p for p in (d.get("pending") or []) if float(p.get("expire_at") or 0)>now_ts
+                     or CS.advance_open(p,now_ts)]
             today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
 
-            def _add(kind: str, body: str, due: float, label: str = "") -> None:
+            import hashlib as _hl
+
+            def _pid_of(kind: str, body: str, due: float) -> str:
+                try:
+                    return _hl.sha1(("%s|%s|%d" % (kind, body, int(float(due or 0)))).encode("utf-8")).hexdigest()[:16]
+                except Exception:
+                    return ""
+
+            for _it0 in items:
+                if not _it0.get("id"):
+                    _it0["id"] = _pid_of(str(_it0.get("kind") or ""), str(_it0.get("text") or ""), float(_it0.get("due_at") or 0))
+
+            def _add(kind: str, body: str, due: float, label: str = ""):
                 body = " ".join(str(body or "").split()).strip("，。！？、,.!? ")[:40]
-                if len(body) < 4:
+                if len(body) < 4 and kind != "appt":
                     return
-                _key = kind + "|" + body
+                _pid = _pid_of(kind, body, due)
                 for it in items:
-                    if (str(it.get("kind") or "") + "|" + str(it.get("text") or "")) == _key:
-                        return
+                    if _pid and str(it.get("id") or "") == _pid:
+                        return it
+                _explicit = (kind == "appt") or bool(_REMIND_RE.search(t or ""))
                 items.append({
                     "kind": kind, "text": body, "due_at": due, "label": label,
-                    # PET3:ttl —— 「一会就睡」这类承诺最多留 2 小时，计划留 12 小时；别隔夜还在问
-                    "expire_at": due + {"appt": 3600, "promise": 2 * 3600, "plan": 12 * 3600}.get(kind, 86400),
+                    "expire_at": due + {"appt": 6 * 3600, "promise": 2 * 3600, "plan": 12 * 3600}.get(kind, 86400),
                     "at": now_ts, "asked": 0, "day": today,
+                    "id": _pid, "explicit": bool(_explicit),
+                    "orig_due_at": due, "quiet_shifted": False,
                 })
 
-            _appt = _parse_appt(t, now_ts)
+                return items[-1]
+
+            # 事件时间、提醒发送时间和聊天时间分别保存。改期时沿用同一事件编号。
+            facts = [f for f in d.get("facts",[]) if float(f.get("expire_at") or 0)>now_ts]
+            dated = [v for v in d.get("schedule_dates",[]) if float(v.get("expire_at") or 0)>now_ts]
+            eid = CS.event_key(now_ts,t)
+
+            def put_fact(start, content):
+                day = datetime.datetime.fromtimestamp(start)
+                facts[:] = [f for f in facts if f.get("event_id") != eid]
+                facts.append(dict(event_id=eid,text=content,ts=now_ts,
+                                  day=day.date().isoformat(),
+                                  expire_at=day.replace(hour=23,minute=59,second=59).timestamp()))
+                d["facts"] = facts[-getattr(self,"_FACT_MAX",6):]
+
+            def add_clock(start, body, title, requested=None, previous=None):
+                hm = time.strftime("%H:%M",time.localtime(start))
+                label = time.strftime("%Y-%m-%d %H:%M",time.localtime(start))
+                it = _add("appt",body,start,label)
+                if it:
+                    if it.get("event_id") and it["event_id"] != eid:
+                        return
+                    it["event_id"] = eid
+                    it["subject"] = title
+                    it["requested"] = bool(_REMIND_RE.search(body)) if requested is None else requested
+                    it["event_plan"] = bool(it.get("event_plan")) or bool(_APPT_EVENT_RE.search(str(body or "")))
+                    it["day"] = label[:10]
+                    options = {k:previous[k] for k in ("advance_min","note") if previous and k in previous}
+                    options.update(CS.reminder_options(t))
+                    CS.set_notice(it,options,d,now_ts,_clamp_quiet)
+                    put_fact(start,hm+" "+title)
+
+            def remember_date(start, subject, precision, end=0):
+                until = end or (datetime.datetime.fromtimestamp(start).replace(
+                    hour=23,minute=59,second=59).timestamp())
+                dated.append(dict(event_id=eid,subject=subject,start=start,at=now_ts,
+                                  precision=precision,expire_at=until))
+                d["schedule_dates"] = dated[-32:]
+
+            def merge_repeats(group):
+                # 仅处理已经确认的同一预约，保留最初的事件编号及明确的提醒意愿。
+                first = group[0]
+                if any(CS.requested(p) for p in group):
+                    first["requested"] = True
+                if any(p.get("event_plan") for p in group):
+                    first["event_plan"] = True
+                removed = set()
+                for extra in group[1:]:
+                    items.remove(extra)
+                    if extra.get("event_id") and extra["event_id"]!=first.get("event_id"):
+                        removed.add(extra["event_id"])
+                facts[:] = [f for f in facts if f.get("event_id") not in removed]
+                d["facts"] = facts
+                d["pending"] = items
+                return first
+
+            req = CS.change_request(t,now_ts)
+            if req and not re.search(r"(?:没有|没)课",t):
+                if req["op"] == "ignore":
+                    return True
+                candidates = {}
+                repeats = {}
+                for it in items:
+                    if it.get("kind") != "appt" or (it.get("asked") and not CS.advance_open(it,now_ts)):
+                        continue
+                    start = float(it.get("orig_due_at") or it["due_at"])
+                    words = CS.appointment_subjects(it)
+                    key = CS.pending_key(it)
+                    if key:
+                        group = repeats.setdefault(key,[])
+                        group.append(it)
+                        if len(group)>1:
+                            continue
+                    candidates[it.get("event_id") or it["id"]] = (it,words,start)
+                for v in dated:
+                    candidates[v["event_id"]] = (v,CS.subjects(v["subject"]),v["start"])
+                decision = CS.resolve_change(req,(
+                    (key,words,start) for key,(it,words,start) in candidates.items()
+                    if req.get("keys") or now_ts-float(it.get("at") or 0) <= 6*3600),now_ts)
+                if not decision:
+                    return True
+                match,target = decision
+                title = "、".join(sorted(req["keys"]))
+                if match is not None:
+                    old,words,start = candidates[match]
+                    if old.get("id"):
+                        CS.drop_quiet_note(d, old["id"])
+                    group = repeats.get(CS.pending_key(old))
+                    if group and len(group)>1:
+                        merge_repeats(group)
+                    eid = match
+                    title = old.get("subject") or title or "、".join(sorted(words)) or old.get("text","")
+                    if old in dated:
+                        dated.remove(old)
+                    else:
+                        items.remove(old)
+                    day = time.strftime("%Y-%m-%d",time.localtime(start))
+                    hm = time.strftime("%H:%M",time.localtime(start))
+                    # 旧版本的事实卡没有编号，仅移除同日同钟点且事项一致的唯一匹配。
+                    legacy = [f for f in facts if not f.get("event_id") and f.get("day")==day
+                              and str(f.get("text","")).startswith(hm+" ")
+                              and CS.subjects(f["text"]) & words]
+                    facts[:] = [f for f in facts if f.get("event_id")!=eid
+                                and not (len(legacy)==1 and f is legacy[0])]
+                    d["facts"] = facts
+                    d["schedule_dates"] = dated
+                if target:
+                    start = target["ts"]
+                    if target["precision"]=="clock":
+                        if not now_ts < start <= now_ts+370*86400:
+                            return True
+                        formatted = time.strftime("%Y年%m月%d日 %H:%M ",time.localtime(start))
+                        if match is not None and old.get("silent"):
+                            remember_date(start,title,"clock")
+                            dated[-1]["silent"] = True
+                            put_fact(start,time.strftime("%H:%M ",time.localtime(start))+title)
+                        else:
+                            want = CS.requested(old) if match is not None and old.get("kind")=="appt" else None
+                            add_clock(start,formatted+title,title,want,old if match is not None else None)
+                    else:
+                        if target.get("end",start+86400)<=now_ts:
+                            return True
+                        remember_date(start,title,target["precision"],target.get("end"))
+                        if match is not None and old.get("silent"):
+                            dated[-1]["silent"] = True
+                        if target["precision"]!="range":
+                            put_fact(start,title+"（具体时间待定）")
+                d["pending"] = items
+                self._ps_save(d)
+                return True
+
+            if CS.invalid_plan(t):
+                return not bool(re.search(r"(?:没有|没)课",t))
+            _appt = _parse_appt(t, now_ts, detail=True, default_ts=default_ts)
             if _appt is not None:
-                _add("appt", t, _appt[0], _appt[1])
+                title = CS.event_title(t[_appt["match_end"]:]).removeprefix("的")
+                if not title:
+                    title = "、".join(sorted(CS.subjects(t))) or t
+                # 复述或追加请求只升级同一预约，不能合并不同地点、科目或不同时刻。
+                # 日级记录只在同一简单事项补全钟点时合并，拒绝提醒的记录保持独立。
+                simple = CS.simple_event(t)
+                if simple:
+                    replaced = {v["event_id"] for v in dated if v.get("simple")==simple
+                                and v.get("precision")=="day" and not v.get("silent")
+                                and CS.same_date(v["start"],_appt["ts"])}
+                    if replaced:
+                        dated[:] = [v for v in dated if v.get("event_id") not in replaced]
+                        facts[:] = [f for f in facts if f.get("event_id") not in replaced]
+                        d["schedule_dates"] = dated
+                        d["facts"] = facts
+                key = CS.appointment_key(t,_appt["ts"])
+                repeats = [p for p in items if key and CS.pending_key(p,now_ts)==key]
+                if any(CS.advance_open(p,now_ts) for p in repeats):
+                    return True
+                if repeats:
+                    duplicate = merge_repeats(repeats)
+                    if _REMIND_RE.search(t):
+                        duplicate["requested"] = True
+                        if _APPT_EVENT_RE.search(t):
+                            duplicate["event_plan"] = True
+                        options = CS.reminder_options(t)
+                        if options.get("advance_min",duplicate.get("advance_min",0)) != duplicate.get("advance_min",0):
+                            duplicate.setdefault("orig_due_at",_appt["ts"])
+                            CS.set_notice(duplicate,options,d,now_ts,_clamp_quiet)
+                        elif "note" in options:
+                            duplicate["note"] = options["note"]
+                    self._ps_save(d)
+                    return True
+                add_clock(_appt["ts"],t,title)
             else:
+                parsed = _parse_when(t,now_ts,default_ts=default_ts)
+                keys = CS.subjects(t)
+                # 只按对应行程分句排除已发生的事，后面的情绪或独立安排仍走正常分支。
+                _trips = [part for part in parts if CS.subjects(part) or _PLAN_RE.search(part)]
+                _trip = ""
+                if not _trips and len(parts)==1 and "图书馆" in t:
+                    _trips = parts
+                if len(_trips)==1:
+                    _part = _trips[0]
+                    _when = parsed if _part==t else _parse_when(_part,now_ts,default_ts=default_ts)
+                    _trip = CS.trip_report(_part,now_ts,_when)
+                if not _trip and "面试" in keys and CS.interview_result(t,now_ts,parsed):
+                    _trip = "完成"
+                if (not _trip and keys and parsed and parsed["precision"] in ("day","range","period")
+                        and parsed.get("end",parsed["ts"]+86400)>now_ts):
+                    title = "、".join(sorted(keys))
+                    simple = CS.simple_event(t) if parsed["precision"]=="day" else ""
+                    if simple and any(p.get("kind")=="appt" and (not p.get("asked") or CS.advance_open(p,now_ts))
+                            and CS.same_date(p.get("orig_due_at") or p["due_at"],parsed["ts"])
+                            and CS.simple_event(p.get("text",""))==simple for p in items):
+                        return True
+                    dated[:] = [v for v in dated if (v["start"],v["subject"])!=(parsed["ts"],title)]
+                    remember_date(parsed["ts"],title,parsed["precision"],parsed.get("end"))
+                    if simple:
+                        dated[-1]["simple"] = simple
                 m = _PROMISE_RE.search(t)
                 if m:
                     _add("promise", t[max(0, m.start()): m.end() + 12], now_ts + 3600)
                 else:
                     m = _EMO_RE.search(t)
                     if m:
-                        # PET3:emo-short —— 只存一句概括，不存原话；原话里常有反讽，隔几小时再贴回去会变成审问
                         _brief = "他说过一句心情不太好的话（大约 %s 点前后）" % time.strftime("%H", time.localtime(now_ts))
                         _tone = "joke" if _JOKE_RE.search(t) else "plain"
                         _add("emo", _brief,
                              now_ts + random.uniform(3 * 3600, 10 * 3600))
-                        # PET3:care —— 他难受的时候，隔 20–60 分钟轻轻问一句「缓过来没」
                         _recent_care = [
                             p for p in items
                             if str(p.get("kind") or "") == "care"
@@ -2771,37 +3406,47 @@ class MemoriesPlugin(Star):
                         ]
                         if not _recent_care:
                             _add("care", _brief, _clamp_quiet(now_ts + random.uniform(20 * 60, 60 * 60)))
-                        # PET3:tone —— 半开玩笑的记成 joke，之后允许顺着玩笑接，但不许把指代绕乱
                         for _it in items:
                             if str(_it.get("kind") or "") in ("emo", "care") and str(_it.get("text") or "") == _brief:
                                 _it["tone"] = _tone
                     else:
                         m = _PLAN_RE.search(t)
-                        if m:
+                        # 行程和短活动由追问池统一判断时间与取消状态。
+                        if m and not _trip and not any(w in t for w in CS.THREAD_WORDS) and (parsed or not _date_word(t)):
                             head = m.group(1) or ""
                             due = now_ts + random.uniform(2 * 3600, 9 * 3600)
                             if "明" in head:
                                 due = now_ts + random.uniform(16 * 3600, 26 * 3600)
+                            if parsed:
+                                boundary = parsed.get("end") or parsed["ts"]
+                                if parsed["precision"]=="day":
+                                    boundary += 86400
+                                due = max(due,boundary)
                             _add("plan", t[max(0, m.start()): m.end() + 10], due)
-            # PET3:busy —— 在忙/上课/考试/要睡了 → 记一个「别打扰」窗口
-            m = _BUSY_RE.search(t)
-            if m:
-                _bu = _busy_until(t, now_ts)
-                if _bu > float(self.state.get("busy_until") or 0):
-                    self.state["busy_until"] = _bu
-                    self._save_state()
-                    self._dbg("busy", "until %s" % time.strftime("%m-%d %H:%M", time.localtime(_bu)))
             keep = []
             for it in items:
+                if CS.advance_open(it,now_ts):
+                    keep.append(it)
+                    continue
                 if int(it.get("asked") or 0) >= 1:
                     continue
                 if float(it.get("expire_at") or 0) < now_ts:
                     continue
                 keep.append(it)
-            d["pending"] = keep[-12:]
+            _explicit_keep = [it for it in keep if str(it.get("kind") or "") == "appt" or bool(it.get("explicit"))]
+            _low_keep = [it for it in keep if not (str(it.get("kind") or "") == "appt" or bool(it.get("explicit")))]
+            _dropped_n = 0
+            if len(_low_keep) > 12:
+                _dropped_n += len(_low_keep) - 12
+                _low_keep = _low_keep[-12:]
+            if _dropped_n:
+                self._dbg("pending-trim", "dropped=%d explicit=%d low=%d" % (_dropped_n, len(_explicit_keep), len(_low_keep)))
+            d["pending"] = _explicit_keep + _low_keep
             self._ps_save(d)
+            return bool(_appt)
         except Exception as exc:
             self._dbg("pending-err", repr(exc))
+            return True
 
     # ===== PET3:emo3 —— 情绪：结合上下文判读 → 更新状态 → 注入提示词 =====
     def _emo_get(self) -> dict:
@@ -2971,18 +3616,74 @@ class MemoriesPlugin(Star):
             pass
         return best.strip()
 
+    def _last_master_chat(self, rows, now_ts):
+        """私聊收信时间独立于记忆筛选。旧状态可回退到本人归档。"""
+        received = CS.valid_stamp(self.state.get("last_master_message_ts"), now_ts)
+        archived = max(CS.user_stamps(rows, MASTER_QQ, now_ts), default=0)
+        return max(received, archived)
+
+    @staticmethod
+    def _morning_guard(last_chat, now_ts, recent):
+        """今天早上已聊过、刚刚聊过，或者已经主动问候过。"""
+        now = datetime.datetime.fromtimestamp(now_ts)
+        start = now.replace(hour=5, minute=0, second=0, microsecond=0).timestamp()
+        if last_chat and (0 <= now_ts-last_chat <= 3*3600 or start <= last_chat <= now_ts):
+            return True
+        return any(start <= float(x.get("ts") or 0) <= now_ts
+                   and (x.get("tag") == "slot:morning"
+                        or re.search(r"早安|早上好|早呀|早哇|昨晚睡|睡醒了没|起床了吗|早饭|早餐", str(x.get("text") or "")))
+                   for x in recent)
+
+    def _skip_stale_proactive(self, reason, text, last_chat, now_ts, recent):
+        """只检查待发主动消息，不影响被动回复和到点约定。"""
+        if reason.get("reason") == "appt":
+            # 模型生成期间可能收到取消、改期或提前完成消息，必须重新核对原任务。
+            original = reason.get("item") or {}
+            if original.get("id"):
+                current = next((p for p in self._ps_load().get("pending", [])
+                                if p.get("id") == original["id"]), None)
+                if (not current or not CS.due_notice(current, self.state, now_ts)
+                        or any(current.get(field)!=original.get(field) for field in ("note","due_at","advance_min"))):
+                    return "appointment-changed"
+            return ""
+        # 生成和改写期间可能收到新消息。此处不再读生成前的 rows 快照。
+        if self._last_master_chat((), now_ts) > last_chat:
+            return "new-private-message"
+        # 重新核对生成期间的新回复和跨时段情况，明确约定已在上面独立复核。
+        rows = (r for r in self.store.all() if owner_of(r) == MASTER_QQ)
+        if CP.pause_reason(self, recent, last_chat, now_ts) == "unanswered":
+            return "unanswered"
+        marks = CP.care_context(self, rows, recent, now_ts)
+        links = getattr(self, "_links", None)
+        block = (links and links.blocked(reason, text, now_ts)) or CP.care_block(text, marks, now_ts) or CP.repeat_reason(text, recent, last_chat, now_ts)
+        if block:
+            return block
+        if self._morning_guard(last_chat, now_ts, recent):
+            msg = re.sub(r"\s+", "", str(text or ""))
+            if reason.get("tag") == "slot:morning":
+                return "repeat-morning"
+            if re.search(r"早饭|早餐",msg) and any(
+                    0 <= now_ts-float(x.get("ts") or 0) <= 3*3600
+                    and re.search(r"早饭|早餐",str(x.get("text") or "")) for x in recent):
+                if re.search(r"(?:早饭|早餐).{0,6}(?:吗|没|什么|啥)|吃(?:了)?(?:早饭|早餐)(?:了)?[没吗]",msg):
+                    return "repeat-breakfast"
+            if not re.search(r"午睡|午觉|小睡|午休|打盹", msg) and re.search(
+                    r"早安|早上好(?!冷|热|困|累|忙)|早晨好|早[呀哇啊哟]|^早(?:[，,。！!~～]|$)"
+                    r"|(?:醒来|醒|睡醒|起床|起来|起了)(?:了)?(?:没|吗|嘛|么)"
+                    r"|醒没醒|起没起(?:床)?|睡醒没睡醒|还(?:在睡|没醒)(?:觉)?[吗嘛么？?]"
+                    r"|(?:昨晚|昨天晚上|昨夜)?睡(?:得|的)?(?:还)?(?:怎么样|如何|好吗|好不好|好没|好了吗|香吗|够了吗|好不|好嘛|好么)",
+                    msg):
+                return "repeat-morning"
+        return ""
+
     def _unanswered_streak(self, rows: list, now_ts: float) -> int:
         """最近连续几条主动消息他没有回。"""
         try:
-            my_ts = sorted(
-                float(r.get("created_at") or 0)
-                for r in rows
-                if str(r.get("body") or "").startswith("我：")
-            )
+            last_reply = self._last_master_chat(rows, now_ts)
             inits = [float(x.get("ts") or 0) for x in self._init_recent(72.0)]
             n = 0
             for ts in inits[:6]:
-                if any(m > ts for m in my_ts):
+                if last_reply > ts:
                     break
                 n += 1
             return n
@@ -2996,19 +3697,14 @@ class MemoriesPlugin(Star):
     }
 
     def _due_appt(self, now_ts: float):
-        """PET3:appt —— 有没有正好到点的约定（到点前后 30 分钟内）。"""
+        """优先挑选最早到期的可发送事项。"""
         try:
-            for p in (self._ps_load().get("pending") or []):
-                if str(p.get("kind") or "") != "appt":
-                    continue
-                if int(p.get("asked") or 0) >= 1:
-                    continue
-                due = float(p.get("due_at") or 0)
-                if due - 60 <= now_ts <= due + 1800:
-                    return p
-        except Exception:
-            pass
-        return None
+            return min((p for p in (self._ps_load().get("pending") or [])
+                        if CS.due_notice(p, self.state, now_ts)),
+                       key=lambda p: float(p["due_at"]), default=None)
+        except Exception as exc:
+            self._dbg("due-appt-err", type(exc).__name__)
+            return None
 
     def _due_care(self, now_ts: float):
         """PET3:care —— 有没有到点该「轻轻问一句」的（他难受过，隔了 20–60 分钟）。"""
@@ -3018,8 +3714,14 @@ class MemoriesPlugin(Star):
                     continue
                 if int(p.get("asked") or 0) >= 1:
                     continue
+                if p.get("permanent_fail"):
+                    continue
+                if float(p.get("next_retry_at") or 0) > now_ts:
+                    continue
                 due = float(p.get("due_at") or 0)
                 if due <= now_ts <= due + 1800:
+                    if getattr(self, "_links", None) and not self._links.allow(p, now_ts):
+                        continue
                     return p
         except Exception:
             pass
@@ -3042,6 +3744,11 @@ class MemoriesPlugin(Star):
                     continue
                 base = now.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
                 if base <= now_ts <= base + win * 60:
+                    if slot == "morning":
+                        rows = (r for r in self.store.all() if owner_of(r) == MASTER_QQ)
+                        if self._morning_guard(self._last_master_chat(rows, now_ts), now_ts,
+                                               d.get("initiations") or []):
+                            continue
                     return {"slot": slot, "base": base}
         except Exception:
             pass
@@ -3065,6 +3772,11 @@ class MemoriesPlugin(Star):
                         continue
                     if "manual" in " ".join(str(x) for x in (r.get("tags") or [])):
                         continue
+                    _txt0 = body[2:].strip()
+                    if _txt0.endswith(("？", "?")) or re.search(r"(吗|呢|嘛|么)[？?]?$", _txt0):
+                        continue
+                    if any(k in body for k in ("前女友", "学姐", "别的女生", "分手", "生理期", "不想提", "别提", "隐私")):
+                        continue
                     cand.append((int(r.get("cake") or 0), r))
                 if cand:
                     cand.sort(key=lambda x: -x[0])
@@ -3073,7 +3785,7 @@ class MemoriesPlugin(Star):
             return None
         return None
 
-    def _pick_reason(self, rows: list, now_ts: float, allow_mood: bool = False, force: bool = False) -> dict | None:
+    def _pick_reason(self, rows: list, now_ts: float, allow_mood: bool = False, force: bool = False, last_chat: float | None = None, care_marks=None) -> dict | None:
         """按「跟进 → 忽然想起 → 时刻 → 自己的状态 → 有点闷」的顺序挑由头。"""
         # PET3:peek —— 她发了消息他没回，偷看他电脑在干嘛（只在"玩/看视频"时开口）
         try:
@@ -3081,19 +3793,19 @@ class MemoriesPlugin(Star):
             _lp = float(_ps.get("last_proactive_ts") or 0)
             _pl = float(_ps.get("peek_last") or 0)
             _pc = int(_ps.get("peek_count") or 0)
-            if _ps.get("peek_enabled") is False:
-                return None   # PET3:peekoff 关了就直接跳过，不写 err 日志
+            _peek_off = (_ps.get("peek_enabled") is False)  # PET3:peekoff 关了只是跳过偷看
             _today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
             if str(_ps.get("peek_day") or "") != _today:
                 _pc = 0
-            _last_chat = max([float(r.get("created_at") or 0) for r in rows
-                              if str(r.get("body") or "").startswith("我：")] or [0])
+            _last_chat = last_chat if last_chat is not None else CS.last_user_time(rows)
             _h0 = time.localtime(now_ts).tm_hour
-            if (_lp and (now_ts - _lp) >= 900 and _last_chat < _lp and 8 <= _h0 < 24
+            _due_now0 = any(CS.due_notice(p, self.state, now_ts) for p in (_ps.get("pending") or []))
+            if (not _peek_off) and (not _due_now0) and (_lp and (now_ts - _lp) >= 900 and _last_chat < _lp and 8 <= _h0 < 24
                     and _pc < 2 and (now_ts - _pl) >= 4 * 3600):
                 import sys as _sys2
-                if _BRIDGE_DIR not in _sys2.path:
-                    _sys2.path.insert(0, _BRIDGE_DIR)
+                _bridge_dir = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "dsh-bridge")
+                if _bridge_dir not in _sys2.path:
+                    _sys2.path.insert(0, _bridge_dir)
                 import peek as _peek
                 _h = _peek.peek_hint()
                 _kind = _h.get("kind")
@@ -3107,30 +3819,45 @@ class MemoriesPlugin(Star):
                         "reason": "peek",
                         "tag": "peek",
                         "kind": "peek",
-                        "desc": ("你刚才给他发过一条消息，他一直没回。你现在偷偷看到他电脑上的样子："
+                        "desc": ("你刚才给他发过一条消息，他一直没回。你忍不住瞄了一眼他电脑上的样子："
                                  + str(_h.get("line") or "")
                                  + " 你不是监控软件，你只是有点酸、有点委屈。只说一两句，说得像人："
-                                   "不许列证据、不许提「进程/后台/看到你的屏幕/监控」这类词、不许训话；"
+                                   "他不问就别主动提这事；他要问「你怎么知道」，就老实承认「我刚瞄了一眼你的屏幕」，可以有点心虚、有点不好意思，但不许撒谎说「猜的」；不用报进程名、不用列证据、不许训话；"
                                    "短，软里带刺，可以带一句你自己的小心思。"),
                     }
                 self._ps_save(_ps)
         except Exception as _e:
             self._dbg("peek-err", str(_e)[:60])
+        # PET3:appt-first —— 有明确时间的约定（「五点半下课」）排在闲聊跟进之前
+        try:
+            _psd0 = self._ps_load()
+            _due_appts0 = [p for p in (_psd0.get("pending") or []) if CS.due_notice(p, self.state, now_ts)]
+            if _due_appts0:
+                _due_appts0.sort(key=lambda p: float(p.get("due_at") or 0))
+                _ap0 = _due_appts0[0]
+                return {
+                    "reason": "appt", "kind": "appt", "tag": "appt",
+                    "desc": CS.appointment_prompt(_ap0,now_ts,_ago_label(_ap0.get("at"),now_ts)),
+                    "item": _ap0,
+                }
+        except Exception as _ae0:
+            self._dbg("appt-first-err", repr(_ae0)[:60])
+        _permitted = None
         # PET3:threadpick —— 第一顺位：他没讲完的事（上海/比赛/讲座…），直接问这一件
         try:
-            _pool = CS.build_thread_pool(self.store, MASTER_QQ, now_ts, state=self.conv)
+            silent_ids = CS.silent_threads(_psd0)
+            _pool = CS.build_thread_pool(self.store, MASTER_QQ, now_ts, state=self.conv, silent_ids=silent_ids)
+            _permitted = self._links.checker(now_ts, rows) if getattr(self, "_links", None) else None
+            if _permitted:
+                _pool = [p for p in _pool if _permitted(p)]
             if _pool:
                 _m = _pool[0]
-                try:
-                    self.conv.mark_material(_m["key"], now_ts)
-                except Exception:
-                    pass
                 self._dbg("thread-pick", str(_m["key"]))
                 return {
                     "reason": "thread",
                     "tag": "thread",
                     "kind": "thread",
-                    "desc": str(_m["text"]),
+                    "material_key": _m["key"], "desc": str(_m["text"]),
                 }
         except Exception as _te:
             self._dbg("thread-pick-err", repr(_te)[:60])
@@ -3138,17 +3865,15 @@ class MemoriesPlugin(Star):
         d = self._ps_load()
         inits = list(d.get("initiations") or [])
         used = {str(i.get("tag") or "") for i in inits if now_ts - float(i.get("ts") or 0) < 86400}
-        _appts = [
-            p for p in (d.get("pending") or [])
-            if str(p.get("kind") or "") == "appt"
-            and int(p.get("asked") or 0) < 1
-            and float(p.get("due_at") or 0) - 60 <= now_ts <= float(p.get("due_at") or 0) + 1800
-        ]
+        _appts = [p for p in (d.get("pending") or []) if CS.due_notice(p, self.state, now_ts)]
         # PET3:care —— 他难受过，隔了一会儿回头问一句（比别的事都优先）
         _cares = [
             p for p in (d.get("pending") or [])
             if str(p.get("kind") or "") == "care"
+            and (not _permitted or _permitted(p))
             and int(p.get("asked") or 0) < 1
+            and not p.get("permanent_fail")
+            and float(p.get("next_retry_at") or 0) <= now_ts
             and float(p.get("due_at") or 0) <= now_ts <= float(p.get("due_at") or 0) + 1800
         ]
         if _cares:
@@ -3168,9 +3893,9 @@ class MemoriesPlugin(Star):
         _slot_now = self._due_slot(now_ts)
         if _slot_now:
             _slot_desc = {
-                "morning": "现在是早上八点半。用「早」开场，问一句昨晚睡得怎么样、今天打算做什么。不要提这条是定时的。",
-                "noon": "现在是中午十二点四十。问一句午饭吃了没、吃的什么，顺带说一句你自己在做什么。不要提这条是定时的。",
-                "night": "现在是晚上十一点二十。温柔但认真地提醒他该睡了：让他把手头这段收个尾，说一句你等他一起歇。不要提这条是定时的。",
+                "morning": "早上自然打个招呼，无需追问作息。不要提这条是定时的。",
+                "noon": "午间轻松说一句，别催他吃饭或汇报行程。不要提这条是定时的。",
+                "night": "夜里轻轻道声晚安，不催他收工或等他回复。不要提这条是定时的。",
             }[_slot_now.get("slot")]
             return {
                 "reason": "slot", "kind": "slot", "tag": "slot:" + str(_slot_now.get("slot")),
@@ -3181,7 +3906,7 @@ class MemoriesPlugin(Star):
             p = _appts[0]
             return {
                 "reason": "appt", "kind": "appt", "tag": "appt",
-                "desc": "他%s说过「%s」，而 %s 这个时间已经到了。顺着这个时间点问一句（别提『提醒』『闹钟』，就像你一直记着这件事）。原话里的「我」是他、「你」是你自己，别反过来说。" % (_ago_label(p.get("at"), now_ts), p.get("text"), p.get("label") or ""),
+                "desc": CS.appointment_prompt(p,now_ts,_ago_label(p.get("at"),now_ts)),
                 "item": p,
             }
         pend = [
@@ -3189,7 +3914,12 @@ class MemoriesPlugin(Star):
             if float(p.get("due_at") or 0) <= now_ts
             and float(p.get("expire_at") or 0) > now_ts
             and int(p.get("asked") or 0) < 1
+            and not p.get("permanent_fail")
+            and float(p.get("next_retry_at") or 0) <= now_ts
             and str(p.get("kind") or "") not in ("care",)
+            and (not _permitted or _permitted(p))
+            and not (p.get("kind") == "plan" and any(
+                w in str(p.get("text") or "") for w in CS.THREAD_WORDS))
         ]
         order = {"promise": 0, "plan": 1, "emo": 2}
         pend.sort(key=lambda p: (order.get(str(p.get("kind")), 9), float(p.get("due_at") or 0)))
@@ -3247,34 +3977,33 @@ class MemoriesPlugin(Star):
                     continue
                 if any(k in body for k in ("前女友", "学姐", "别的女生", "分手")):
                     continue
-                if now_ts - float(r.get("created_at") or 0) < 2 * 86400:
+                spoken = float(r.get("created_at") or 0)
+                if not spoken or now_ts - spoken < 2 * 86400 or r.get("kind") != "对话":
                     continue
-                # cake 只当排序权重，不再是入选门槛
-                cands.append((rid, body, int(r.get("cake") or 0)))
+                if care_marks is not None and CP.care_block(raw, care_marks, now_ts):
+                    continue
+                cands.append((rid, body, int(r.get("cake") or 0), spoken))
             if cands:
                 cands.sort(key=lambda c: c[2], reverse=True)
-                rid, body, _cake = random.choice(cands[-30:])
+                rid, body, _cake, spoken = random.choice(cands[:30])
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(spoken))
                 return {
                     "reason": "flashback", "tag": "flashback", "mid": rid,
-                    "desc": ("你忽然想起一件旧事（一两个月前的，不是刚才）：那是**你自己**当时说的话，" + body[:70]
-                             + "。说这话的人是你，不是他——别写成「你之前说过」「你说过」；也别照抄，用你自己的口气重说一遍。")
-                            if str(body).startswith("她说过") else
-                            ("你忽然想起一件旧事（一两个月前的，不是刚才）：那是**他**当时说的话，" + body[:70]
-                             + "。说这话的人是他，不是你——别把主语换成你自己。"),
+                    "desc": f"回忆 {when} 的一段对话，日期仅指说话时间。{body[:100]}。保留说话人，只作感想，别追问进度或猜发生日期。",
                 }
         # PET3:idlevoice —— 他好几个小时没出现了：想他 / 问他在干嘛 / 提醒他吃饭睡觉
         try:
-            _last_chat = max([float(r.get("created_at") or 0) for r in rows], default=0)
+            _last_chat = last_chat if last_chat is not None else CS.last_user_time(rows)
             _idle_h = (now_ts - _last_chat) / 3600.0 if _last_chat else 0.0
         except Exception:
             _idle_h = 0.0
         if _idle_h >= 4.0 and "miss" not in used:
-            _ago = "四个多小时" if _idle_h < 8 else ("大半天" if _idle_h < 16 else "一整天还多")
+            _ago = "好几个小时" if _idle_h < 12 else "大半天" if _idle_h < 24 else "一天以上"
             return {
                 "reason": "miss", "kind": "miss", "tag": "miss",
-                "desc": ("他已经%s没出现了。你可以轻轻问一句他在干嘛、说一句有点想他、或者提醒他吃饭喝水休息。"
+                "desc": ("他已经%s没出现了。有点想他就直接说，别问行程、催吃饭或催休息。"
                          "不要质问，不要抱怨他消失，**不要说出具体几个小时/几天**，也不要提日记和日程。"
-                         "只写一到两句，像自己忍不住想知道他怎么样了。" % _ago),
+                         "只说一句，不要求回复。" % _ago),
             }
         # PET3:anniv —— 正好一个月前的今天他说过什么（共同叙事，只用真事）
         if "anniversary" not in used and random.random() < 0.5:
@@ -3285,14 +4014,14 @@ class MemoriesPlugin(Star):
                 return {
                     "reason": "anniversary", "tag": "anniversary",
                     "mid": str(_row.get("id") or ""),
-                    "desc": "差不多正好过了%s。那天他说过：%s 别提日期、别写「纪念日」这种词，就顺手提一句那会儿的事（原话里的「我」是他、「你」是你自己）。" % (
+                    "desc": "差不多正好过了%s。%s 别提日期、别写「纪念日」这种词，就顺手提一句那会儿的事（原话里的「我」是他、「你」是你自己，不是第三个人「她」）。" % (
                         "一个月" if _days == 30 else ("两个月" if _days == 60 else "三个月"), _b[:70]),
                 }
         if "time" not in used:
             h = time.localtime(now_ts).tm_hour
             slot = ""
             if 7 <= h <= 9:
-                slot = "早上，他刚起或者正要开始一天"
+                slot = "早上，不假定他刚醒"
             elif 11 <= h <= 13:
                 slot = "中午"
             elif 17 <= h <= 19:
@@ -3328,14 +4057,15 @@ class MemoriesPlugin(Star):
         # 让她有「不是他说过的事」可聊，而不是把他的旧话翻来覆去。
         if "topic" not in used:
             try:
-                _pool = CS.build_material_pool(self.store, MASTER_QQ, self.data_dir, now_ts, random)
+                _pool = CS.build_material_pool(self.store, MASTER_QQ, self.data_dir, now_ts, random, state=self.conv)
+                if care_marks is not None:
+                    _pool = [m for m in _pool if not CP.care_block(m["text"], care_marks, now_ts)]
                 _mat = CS.pick_material(self.conv, _pool, now_ts)
                 if _mat:
-                    self.conv.mark_material(_mat["key"], now_ts)
                     return {
-                        "reason": "topic", "tag": "topic",
-                        "desc": "你忽然想到一件属于你自己的事（不是他说的）：" + str(_mat.get("text") or "")[:90]
-                                + "。用你自己的口吻，说出**具体的那件事**（你在做什么、想去做什么、或者想问什么），"
+                        "reason": "topic", "tag": "topic", "material_key": _mat["key"],
+                        "desc": "参考这段材料，保留原说话人和时间：" + str(_mat.get("text") or "")[:120]
+                                + "。只表达感想，不追问过去事情的进度。"
                                   "一到两句，别说是素材。"
                                   "如果这个由头你实在说不出具体内容，就只回一个字：NO。",
                     }
@@ -3360,16 +4090,18 @@ class MemoriesPlugin(Star):
         if _plain_today < 2 and ((now_ts - _last_any) >= 3.5 * 3600 or force):
             return {
                 "reason": "plain", "kind": "plain", "tag": "plain",
-                "desc": "没有具体的事，就是忽然想跟他说一句。可以是「你还在忙吗」「在干嘛」「我想你了」这类最朴素的一句，别铺垫、别解释、别提你在做什么。",
+                "desc": "说一个有趣的小想法，先给出自己的答案，不用他接话。",
             }
         return None
 
     # PET3:proactive
-    async def _qq_send(self, text: str) -> bool:
-        """PET3:qqpush —— 用 NapCat 的 OneBot HTTP 直接私聊账号主"""
+    async def _qq_send(self, text: str) -> dict:
+        """PET3:qqpush —— 用 NapCat 的 OneBot HTTP 直接私聊账号主（只发绑定的 QQ）"""
+        out = {"ok": False, "retcode": None, "message_id": None, "error": "", "status": "failed"}
         if not text:
-            return False
-        try:
+            return out
+
+        def _do():
             import urllib.request as _ur
             payload = json.dumps({"user_id": int(MASTER_QQ), "message": text}, ensure_ascii=False).encode("utf-8")
             req = _ur.Request(
@@ -3378,10 +4110,28 @@ class MemoriesPlugin(Star):
                 headers={"Content-Type": "application/json"},
             )
             with _ur.urlopen(req, timeout=10) as resp:
-                body = resp.read().decode("utf-8", "ignore")
-            ok = '"retcode":0' in body.replace(" ", "")
+                return resp.read().decode("utf-8", "ignore")
+
+        try:
+            body = await asyncio.to_thread(_do)
+            try:
+                data = json.loads(body) if body else {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            rc = data.get("retcode")
+            dd = data.get("data") if isinstance(data.get("data"), dict) else {}
+            ok = (rc == 0)
+            out.update({
+                "ok": ok,
+                "retcode": rc,
+                "message_id": dd.get("message_id"),
+                "error": "" if ok else str(data.get("message") or data.get("wording") or body[:120]),
+                "status": "sent" if ok else ("failed" if rc is not None else "unknown"),
+            })
             self._dbg("qqpush", ("ok " if ok else "fail ") + text[:50] + " | " + body[:120])
-            return ok
+            return out
         except Exception as exc:
             # PET3:qqpush-noise —— 同一种错一小时最多记一次
             try:
@@ -3391,7 +4141,11 @@ class MemoriesPlugin(Star):
                     self._dbg("qqpush-err", repr(exc))
             except Exception:
                 pass
-            return False
+            out["error"] = repr(exc)[:160]
+            _low = repr(exc).lower()
+            out["status"] = "unknown" if any(k in _low for k in ("timed out", "timeout", "time out", "reset by peer", "remotedisconnected", "badstatusline")) else "failed"
+            return out
+
 
     async def _append_self_to_history(self, text: str) -> None:
         """PET3:selfhist —— 把主动发出去的话补进 AstrBot 会话历史（最后一条 assistant）。
@@ -3449,18 +4203,48 @@ class MemoriesPlugin(Star):
                 if not rows:
                     continue
                 now_ts = time.time()
-                # PET3:busy —— 他说在忙/上课/考试/要睡了，这段时间先别打扰
-                _busy_until = float(self.state.get("busy_until") or 0)
-                if not _force and _busy_until > now_ts:
-                    continue
+                # PET3:sendstate —— 上次发送没写回（崩溃/关闭）：标 unknown，不自动重发
+                try:
+                    _st0 = self._ps_load()
+                    _sd = _st0.get("sending")
+                    if isinstance(_sd, dict) and _sd:
+                        _st0.pop("sending", None)
+                        _us0 = list(_st0.get("unknown_sends") or [])
+                        _us0.insert(0, {"at": float(_sd.get("at") or 0), "tag": str(_sd.get("tag") or ""),
+                                        "kind": str(_sd.get("kind") or ""), "text": str(_sd.get("text") or "")[:80],
+                                        "error": "stale sending", "task": str(_sd.get("id") or "")})
+                        _st0["unknown_sends"] = _us0[:20]
+                        _sk0 = dict(_st0.get("sent_keys") or {})
+                        if _sd.get("id"):
+                            _sk0[str(_sd.get("id"))] = float(_sd.get("at") or now_ts)
+                        _st0["sent_keys"] = _sk0
+                        _st0["cool_until"] = max(float(_st0.get("cool_until") or 0), now_ts + 15 * 60)
+                        _st0["last_send_result"] = {"at": now_ts, "result": "unknown",
+                                                    "task": str(_sd.get("id") or ""), "note": "stale sending"}
+                        self._ps_save(_st0)
+                        self._dbg("proactive-qq", "stale sending -> unknown, no auto resend")
+                        continue
+                except Exception as _se0:
+                    self._dbg("sending-check-err", repr(_se0)[:60])
                 _appt_now = self._due_appt(now_ts)
                 _care_now = self._due_care(now_ts)
                 _slot_now = self._due_slot(now_ts)
-                last_chat = max(float(r.get("created_at") or 0) for r in rows)
-                if not _force and now_ts - last_chat < (15 * 60 if (_appt_now or _care_now or _slot_now) else 40 * 60):
+                # PET3:busy —— 他说在忙/上课/考试/要睡了，这段时间先别打扰；明确约定到点可以发
+                _busy_until = float(self.state.get("busy_until") or 0)
+                if not _force and _busy_until > now_ts and not _appt_now:
+                    continue
+                last_chat = self._last_master_chat(rows, now_ts)
+                if not last_chat:
+                    continue
+                if not _force and not _appt_now and now_ts - last_chat < (15 * 60 if (_care_now or _slot_now) else 40 * 60):
                     continue
                 # PET3:initledger —— 主动消息不写记忆库了，间隔判断改读状态台账
                 _recent_init = self._init_recent(24.0)
+                links = getattr(self, "_links", None)
+                if not _appt_now and links and links.pause(now_ts, _recent_init, last_chat):
+                    continue
+                if not _appt_now and CP.pause_reason(self, _recent_init, last_chat, now_ts):
+                    continue
                 last_pro = max([float(x.get("ts") or 0) for x in _recent_init], default=0)
                 _base = max(last_pro, last_chat)
                 _rng = random.Random(int(_base) // 60 if _base else 1)
@@ -3494,7 +4278,7 @@ class MemoriesPlugin(Star):
                     _due_at = now_ts
                 # 每小时最多 2 次（固定时刻不受这个限制）
                 _recent_h = [i for i in (self._ps_load().get("initiations") or []) if now_ts - float(i.get("ts") or 0) < 3600]
-                if not _force and not _slot_now and len(_recent_h) >= 2:
+                if not _force and not _slot_now and not _appt_now and len(_recent_h) >= 2:
                     continue
                 # PET3:intent —— 心跳 + 掷骰：冷却（60 分钟×U(0.70,1.25)=42~75 分钟，每次重抽）
                 # 过了冷却之后，每 8 分钟的心跳按情绪概率掷一次，掷中才开口；不再「到点必发」。
@@ -3515,13 +4299,11 @@ class MemoriesPlugin(Star):
                     if now_ts < float(_ps.get("next_try") or 0):
                         continue
                     _emo_g = self._emo_get()
-                    _exp = float(_ps.get("expect") or 0)
-                    if _exp and last_chat >= _exp:
-                        _exp = 0.0          # 他已经回了，期待清零
+                    # 没回复不增加主动联系概率。
                     _pp, _terms = _PI.compute_p(
                         now_ts, last_chat,
                         float(_emo_g.get("v") or 0), float(_emo_g.get("i") or 0),
-                        _exp, bool(_cyc.get("in_period")),
+                        0.0, bool(_cyc.get("in_period")),
                     )
                     self._intent_miss_ok = _PI.miss_ok(float(_ps.get("last_miss") or 0), now_ts)
                     if random.random() > _pp:
@@ -3530,11 +4312,15 @@ class MemoriesPlugin(Star):
                         self._dbg("intent", "skip p=%.2f %s" % (_pp, _terms))
                         continue
                     self._dbg("intent", "fire p=%.2f %s miss_ok=%s" % (_pp, _terms, self._intent_miss_ok))
+                    _ps["next_try"] = now_ts + _PI.TICK_SECONDS
+                    self._ps_save(_ps)
                 d = self._ps_load()
                 _today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
 
                 _past_deadline = (now_ts - _base) >= _deadline
-                reason = self._pick_reason(rows, now_ts, allow_mood=(_past_deadline or _force or _hot), force=_force)
+                _marks = {} if _appt_now else CP.care_context(self, rows, _recent_init, now_ts)
+                reason = self._pick_reason(rows, now_ts, allow_mood=(_past_deadline or _force or _hot),
+                                           force=_force, last_chat=last_chat, care_marks=_marks)
                 if not reason:
                     self._dbg("proactive-noreason", "force=%s deadline=%s hot=%s" % (_force, _past_deadline, _hot))
                     continue
@@ -3543,6 +4329,10 @@ class MemoriesPlugin(Star):
                     _quiet_h = (now_ts - last_chat) / 3600.0
                     if _quiet_h >= 6.0 and len(_recent_init) >= 2 and not _idle_mode:
                         self._dbg("proactive-skip", "no-topic %s quiet=%.1fh" % (reason.get("kind"), _quiet_h))
+                        continue
+                if links:
+                    reason = links.choose(reason, d, now_ts, rows)
+                    if not reason:
                         continue
                 prov = None
                 try:
@@ -3554,12 +4344,11 @@ class MemoriesPlugin(Star):
                 # PET3:dialog30 —— 发之前先把最近 30 条对话读一遍：
                 # 带「几点/几天前」+ 按天分组 + 中间断档提示，避免她把几天前的事说成"刚才"
                 _dlg = []
-                _NO_DLG = ("日记", "对话摘要", "daily_summary", "digest")
                 _prev_day = ""
                 _prev_ts = 0.0
-                for _r in rows[-30:]:
-                    if str(_r.get("kind") or "") in _NO_DLG:
-                        continue
+                _dialogue = sorted((r for r in rows if r.get("kind") == "对话" and r.get("origin") == "archive"),
+                                   key=lambda r: float(r.get("created_at") or 0))
+                for _r in _dialogue[-30:]:
                     _b = str(_r.get("body") or "").strip().replace("\n", " ")
                     if not _b:
                         continue
@@ -3597,7 +4386,7 @@ class MemoriesPlugin(Star):
                 try:
                     _qparts = [
                         _absolutize("".join(str(r.get("body") or "")[2:]), _abs_ts(r))
-                        for r in rows
+                        for r in _dialogue
                         if str(r.get("body") or "").startswith("我：")
                     ][-3:]
                     _q = " ".join(_qparts).strip()[:200]
@@ -3614,7 +4403,7 @@ class MemoriesPlugin(Star):
                             semantic_min_sim=float(_s.get("semantic_min_sim") or 0.55),
                             semantic_top_k=int(_s.get("semantic_top_k") or 8),
                         )
-                        _recent_ids = {str(r.get("id") or "") for r in rows[-30:]}
+                        _recent_ids = {str(r.get("id") or "") for r in _dialogue[-30:]}
                         for _score, _row in _hits:
                             if str(_row.get("id") or "") in _recent_ids:
                                 continue
@@ -3626,14 +4415,14 @@ class MemoriesPlugin(Star):
                     if _lines:
                         _mem_block = (
                             "\n你脑子里浮起来的事（最多顺口提一件，别生硬背诵，也别全说）。"
-                            "下面引号里是当时的原话，原话里的「我」指说话的人、「你」指听话的人——"
+                            "下面引号里是当时的原话，原话里的「我」指说话的人、「你」指听话的人；材料里写「N 天前说过」是指他说话的时间，不等于那件事发生在 N 天前，没写日期就只许说「你说过」——"
                             "他说的话里「你」就是你自己，你说的话里「你」就是他：\n"
                             + "\n".join("- " + x for x in _lines) + "\n"
                         )
                 except Exception as exc:
                     self._dbg("proactive-mem-err", repr(exc))
                 _prev_lines = [str(x.get("text") or "").strip() for x in _recent_init if str(x.get("text") or "").strip()][:6]
-                _asked_lines = [str(x.get("text") or "").strip() for x in _recent_init if x.get("q")][:6]
+                _asked_lines = [str(x.get("text") or "").strip() for x in _recent_init if x.get("q") or CP.question(x.get("text"))][:6]
                 _prev_block = (
                     "\n你最近主动发过的（**不要重复这些**，也不要换个说法说同一件事）：\n"
                     + "\n".join("- " + p for p in _prev_lines if p) + "\n"
@@ -3644,10 +4433,8 @@ class MemoriesPlugin(Star):
                     + "\n".join("- " + q for q in _asked_lines if q) + "\n"
                     if any(_asked_lines) else ""
                 )
-                _hm = now.hour * 60 + now.minute
-                _meal_ok = (11 * 60 <= _hm <= 13 * 60 + 30) or (17 * 60 + 30 <= _hm <= 19 * 60 + 30)
-                _slot = ("早上" if now.hour < 11 else "中午" if now.hour < 14 else "下午" if now.hour < 17 else "傍晚" if now.hour < 19 else "晚上")
-                _meal_line = ("可以顺口关心他吃饭。" if _meal_ok else "现在不是饭点，**不要**问他吃没吃饭。")
+                _slot = ("早上" if now.hour < 11 else "中午" if now.hour < 14 else "下午" if now.hour < 17 else "傍晚" if now.hour < 20 else "晚上" if now.hour < 22 else "深夜")
+                _care_line = "" if reason.get("reason") == "appt" else CP.care_hint(_marks, now_ts)
                 # PET3:awayline —— 让他知道距上次说话过了多久，别再"断片"
                 _away_line = ""
                 try:
@@ -3666,40 +4453,13 @@ class MemoriesPlugin(Star):
                         )
                 except Exception:
                     _away_line = ""
-                # PET3:biggap —— 久别（≥24h）必须点明，并且先追问那件"大事"，别用"在干嘛"糊过去
-                try:
-                    if _awh >= 24.0:
-                        _ev = ""
-                        try:
-                            for _k in ("上海", "比赛", "出差", "回家", "旅游", "面试", "考试"):
-                                for _row in list(self.store.all())[-600:]:
-                                    _b = str(_row.get("body") or "")
-                                    _ts = float(_row.get("happened_at") or 0)
-                                    if _k in _b and (now_ts - _ts) < 20 * 86400:
-                                        _ev = _k
-                                        break
-                                if _ev:
-                                    break
-                        except Exception:
-                            _ev = ""
-                        _dayword = "几天" if _awh >= 48 * 2 else ("两三天" if _awh >= 48 else "一天多")
-                        _away_line = (
-                            "**他已经离开 %s**（上次说话是 %s 之前）。第一句必须让他看出你知道他离开过—"
-                            "—用「%s」这种笼统说法（别报精确小时数），不许用「在干嘛」「忙吗」开头。\n"
-                            % (_dayword, ("%d 天" % int(round(_awh / 24.0))) if _awh >= 24 else "%.0f 小时" % _awh, _dayword)
-                        ) + _away_line
-                        if _ev:
-                            _away_line = _away_line + (
-                                "你知道他这几天跟「%s」有关（你自己记得这件事）。"
-                                "**先追问这件大事的具体**：结果怎么样、顺不顺、累不累、还去不去；"
-                                "问一件、别一次问两件；问完这件事再聊别的，别当做没发生过。\n" % _ev
-                            )
-                except Exception:
-                    pass
+                # 久别不根据旧地名指定话题。只有统一追问入口判断是否有待跟进事件。
+                if last_chat and now_ts - last_chat >= 86400:
+                    _away_line += "可以自然问候，不猜他离开的原因，不把过去的行程当成最近的安排。\n"
                 _recent = [i for i in (d.get("initiations") or []) if now_ts - float(i.get("ts") or 0) < 12 * 3600]
-                _q_n = sum(1 for i in _recent if i.get("q"))
+                _q_n = sum(1 for i in _recent if i.get("q") or CP.question(i.get("text")))
                 _q_rule = "这次**不要提问**，就说一句陈述。" if (_recent and _q_n * 3 >= len(_recent)) else "最多问一个问题。"
-                _openers = [str(i.get("text") or "")[:2] for i in (d.get("initiations") or [])][-5:]
+                _openers = [str(i.get("text") or "")[:2] for i in _recent_init[:5]]
                 _openers = [x for x in _openers if x]
                 _open_rule = ("不要用这些开头：" + "、".join(_openers) + "。") if _openers else ""
                 _cycle_line = ""
@@ -3710,34 +4470,34 @@ class MemoriesPlugin(Star):
                         % (int(_cyc.get("period_day") or 1), str(_cyc.get("hint") or ""))
                     )
                 prompt = (
-                    "你在给那个人发消息（他有一阵没说话了）。现在是 %02d:%02d，%s。\n" % (now.hour, now.minute, _slot)
+                    "你在给账号主发消息（他有一阵没说话了）。现在是 %02d:%02d，%s。\n" % (now.hour, now.minute, _slot)
                     + "**这次找他的由头**（必须围着它写，不要写成泛泛的关心）：" + str(reason.get("desc") or "") + "\n"
                     + "你现在的心情：" + self._emo_short() + "。让它从语气里透出来，不要直接说「我心情…」。\n"
                     + _cycle_line
                     + (self._facts_line(now_ts) or "")
-                    + "由头里引号内是他当时说的原话，原话里的「我」是他、「你」是你自己——别照抄他的句子，更别把主语换成你自己。\n"
-                    + (("他今天已经跟你聊过、还醒着：绝对不要问「醒了没」「起床了没」「睡得好吗」「昨晚睡怎么样」这类话。"+"\n") if (now_ts - float(last_chat or 0)) <= 3*3600 else "")
+                    + "保持材料中的说话人。发言时间和事件时间分开。除明确提醒和待跟进事项外，不追问旧事后续，不确定就不报日期。\n"
+                    + (("接着已有对话聊，不重复道早安，不再问醒没醒、起床没、昨晚睡得怎么样。"+"\n") if self._morning_guard(last_chat, now_ts, _recent_init) else "")
                     + "要求：**一句话，最多三十个字**（十几字最好），越短越像真的；像随手按出来的，不是写出来的。"
-                    + "可以就是最朴素的「你还在忙吗」「在干嘛」「我想你了」「累不累」，不用找由头、不用铺垫、不用交代你在做什么。\n"
+                    + CP.prompt_hint(reason, now_ts, _TOPIC_OFFSET)
                     + "**不要问他已经回答过的事**（他刚说过吃过了、在忙、要睡了，就别再问同一件）。\n"
                     + _away_line
-                    + _meal_line + "\n" + _q_rule + _open_rule + "\n"
+                    + _care_line + "\n" + _q_rule + _open_rule + "\n"
                     + "别写「你是不是不想理我」这类话。想他了就直接说想他，别绕成一段感叹。\n"
                     + "**不要写你在做什么**：别说「翻着上面的对话」「翻着翻着又不知道干嘛」「看着屏幕发呆」——这些正是最像凑数的句子。有话就直说，没话就别硬凑一句。\n"
                     + "**你只在屏幕里，没有房间、床、窗外、街道这些物理场景**：不要说自己坐在房间、躺在床上、看着窗外之类的话；要说自己在做什么，就只说屏幕里的事（看着对话、翻以前的话、等你、发呆）。\n"
                     + "**不要评论自己说的话的「数量」**：真人不会说「就这一句」「就这一句话」「这种话也不能说」这种给话定量的收尾——想把话说完就直接说，说完就停。\n"
                     + "（顺带说清楚：抱怨、犹豫、欲言又止这类像人说的话都可以，比如「我这样说是不是很奇怪」「算了不说了」「你别当真」——这些不禁止，只禁给话定量的那种。）\n"
-                    + "称呼他只用「你」：不要用第三人称叫他的名字。\n"
+                    + "称呼他只用「你」：不要用第三人称叫他的名字（别写「某某 刚才…」这种）。\n"
                     + "时间要对得上：说「刚才/昨天/昨晚」之前先看这件事是哪天说的；隔夜的事别写成「刚才」。\n"
                     + _prev_block
                     + _asked_block
                     + _mem_block
                     + "【发之前先读一遍】你们最近 30 条对话（原文，按时间从早到晚；「他：」是他说的，「你：」是你说过的）：\n" + (tail or "（没有最近的对话）") + "\n"
-                    + ("最后一条是：" + _last_line + "。要接着这条往下说，别把它当没发生过。\n" if _last_line else "")
+                    + ("最近一条记录供参考：" + _last_line + "。不代表他当下还在做同一件事。\n" if _last_line else "")
                     + "**先看时间戳再说话**：每行开头的 [月-日 时:分] 是那句话的真实时间。"
                     + "「刚才/刚刚」只允许指 10 分钟以内；几小时前要说「早上」「上午」「那会儿」；隔了一天以上要说「昨天」「前几天」「这几天」。"
                     + "**他和你说上一句话距离现在多久，以时间戳为准**，别把几天前的事说成「刚才」。"
-                    + "**别重复你上面已经说过的话**（也别换个说法说同一件事）；如果他最后一条是在问你、或说了件具体的事，就先接住那句。\n"
+                    + "只围绕这次的由头，不复读、不替他作假设，不把旧问题当成新消息。\n"
                     + "只输出这条消息本身。"
                 )
                 # PET3:persona1 —— 系统提示词 = 部署侧配置的提示词 + 一句「只输出这一条」
@@ -3882,6 +4642,8 @@ class MemoriesPlugin(Star):
                 if text.strip().strip("。.!！").upper() in ("NO", "N") or text.strip().upper().startswith("NO"):
                     # PET3:decline —— 她判断「这个由头没什么可说的」，这一轮就不发
                     self._dbg("proactive-decline", text[:32])
+                    if reason.get("reason") != "appt":
+                        self._retry_conversation_at = time.time() + 8 * 60
                     continue
                 if _PRO_SELF_RE.search(text):
                     # 没话找话的凑数句：这次干脆不发（PET3:notopic）
@@ -4070,25 +4832,57 @@ class MemoriesPlugin(Star):
                             continue
                 except Exception as _nfe:
                     self._dbg("nofake-err", repr(_nfe)[:60])
+                _skip = self._skip_stale_proactive(reason, text, last_chat, time.time(), _recent_init)
+                if _skip:
+                    self._dbg("proactive-skip", _skip)
+                    # 固定时段也要退避，避免同一轮每 30 秒重新请求模型。
+                    self._retry_conversation_at = time.time() + 8 * 60
+                    try:
+                        if hasattr(self, "_ps_save"):
+                            _ps_skip = self._ps_load()
+                            _ps_skip["next_try"] = max(float(_ps_skip.get("next_try") or 0), time.time() + 8 * 60)
+                            self._ps_save(_ps_skip)
+                    except Exception as _ske:
+                        self._dbg("proactive-skip-save", repr(_ske)[:60])
+                    continue
+                _tkey = self._proactive_task_key(reason, _today, now_ts)
+                if links and not links.reserve(reason, time.time()):
+                    self._retry_conversation_at = time.time() + 8 * 60
+                    continue
+                if not self._proactive_sending_begin(_tkey, reason, text, now_ts):
+                    if links:
+                        links.result(reason, "failed", time.time())
+                    continue
+                _sent_ok = False
                 try:
-                    # PET3:missblock —— 「想你」8 小时内只准说一次，超了就整句剃掉（拦生成后的结果）
-                    if "想你" in text:
-                        _miss_ok = True
+                    # PET3:sendstate —— 结果先落盘，语音/历史/台账都放后面且各自隔离
+                    # 发送回执与本地记账是两个结果。即使记账异常也要结束预留。
+                    _qr, _res6 = None, "error"
+                    try:
+                        _qr = await self._qq_send(text)
+                        if not isinstance(_qr, dict):
+                            _qr = {"ok": bool(_qr), "status": "sent" if _qr else "unknown"}
+                        _is_q0 = CP.question(text)
+                        _res6 = self._proactive_record_result(_qr, _tkey, reason, text, now_ts, _is_q0, _mood)
+                    finally:
+                        if links:
+                            links.result(reason, _res6, time.time(), receipt=_qr)
+                    if _res6 in ("sent", "unknown") and reason.get("material_key"):
                         try:
-                            _miss_ok = self._intent_miss_ok(now_ts)
-                        except Exception:
-                            _miss_ok = True
-                        if not _miss_ok:
-                            _keep = [_sg for _sg in re.split(r"(?<=[。！？!?…~～])", text) if "想你" not in _sg]
-                            _new = "".join(_keep).strip(" \t\n，,、")
-                            if len(re.findall(r"[\u4e00-\u9fff]", _new)) < 6:
-                                self._dbg("proactive-missblock", "drop")
-                                continue
-                            self._dbg("proactive-missblock", _new[:24])
-                            text = _new
-                    if await self._qq_send(text):
-                        self._dbg("proactive-qq", "sent")
-                        # PET3:xvoice-proactive —— 关心/亲近/睡前 这类主动话，顺便配一条语音（一天≤3、间隔≥60分）
+                            self.conv.mark_material(reason["material_key"], now_ts)
+                        except Exception as exc:
+                            self._dbg("material-save-error", type(exc).__name__)
+                    if _res6 == "save-fail":
+                        self._dbg("proactive-qq", "state-save-fail after send; optional side effects skipped")
+                        continue
+                    if _res6 == "sent":
+                        _sent_ok = True
+                        self._dbg("proactive-qq", "sent mid=%s" % (_qr.get("message_id") or ""))
+                        try:
+                            self._body_signal("greet")
+                        except Exception as _be:
+                            self._dbg("body-signal-err", repr(_be)[:60])
+                                                # PET3:xvoice-proactive —— 想他/撒娇/睡前 这类主动话，顺便配一条语音（一天≤3、间隔≥60分）
                         try:
                             import sys as _sys
                             _vp = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "voice")
@@ -4102,53 +4896,32 @@ class MemoriesPlugin(Star):
                             self._dbg("proactive-voice", "ok" if _audio else "skip")
                         except Exception as _ve:
                             self._dbg("proactive-voice-err", repr(_ve))
-                        # PET3:selfhist —— 主动消息走 NapCat 直发，不经过 AstrBot 管线，
-                        # 所以必须手动补一条 assistant 记录，否则下一轮她"不记得自己说过"。
-                        await self._append_self_to_history(text)
+                        try:
+                            await self._append_self_to_history(text)
+                        except Exception as _he:
+                            self._dbg("selfhist-err", repr(_he)[:60])
                         if _cycle_line:
-                            self._cycle_mark_said()
+                            try:
+                                self._cycle_mark_said()
+                            except Exception as _ce:
+                                self._dbg("cycle-err", repr(_ce)[:60])
+                        try:
+                            path = os.path.join(self.data_dir, "outbox-webchat.jsonl")
+                            _rotate_log_file(path, 512 * 1024)
+                            with open(path, "a", encoding="utf-8") as f:
+                                import uuid as _u
+                                f.write(json.dumps({"event_id": _u.uuid4().hex[:10], "at": time.time(), "length": len(text), "message_id": _qr.get("message_id"), "retcode": _qr.get("retcode"), "result": "sent"}, ensure_ascii=False) + "\n")
+                        except Exception as _oe:
+                            self._dbg("outbox-err", repr(_oe)[:60])
+                        self._dbg("proactive", "%s|%s|%s" % (reason.get("tag"), reason.get("desc", "")[:24], text[:60]))
+                    elif _res6 == "unknown":
+                        self._dbg("proactive-qq", "unknown-result (timeout) marked; no auto resend")
+                        continue
+                    else:
+                        self._dbg("proactive-qq", "skip-state (send failed)")
+                        continue
                 except Exception as exc:
                     self._dbg("proactive-qq-err", repr(exc))
-                path = os.path.join(self.data_dir, "outbox-webchat.jsonl")
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"text": text, "at": time.time()}, ensure_ascii=False) + "\n")
-                self._dbg("proactive", "%s|%s|%s" % (reason.get("tag"), reason.get("desc", "")[:24], text[:60]))
-                # PET3:nostore —— 主动消息只进对话上下文（_append_self_to_history），不进长期记忆库
-                # 否则她的话会被当成「发生过的事」反复注回自己，越说越像自己。
-
-                _is_q = ("？" in text) or ("?" in text) or text.rstrip().endswith(("吗", "呢", "嘛"))
-                d["initiations"] = ([{
-                    "ts": now_ts, "day": _today, "tag": str(reason.get("tag") or ""),
-                    "kind": str(reason.get("kind") or ""), "text": text[:60],
-                    "desc": str(reason.get("desc") or "")[:80],
-                    "mood": str(_mood or ""),
-                    "mid": str(reason.get("mid") or ""), "q": _is_q,
-                }] + list(d.get("initiations") or []))[:200]
-                if reason.get("reason") in ("pending", "care") and reason.get("item"):
-                    _it = reason["item"]
-                    for p in (d.get("pending") or []):
-                        if str(p.get("text") or "") == str(_it.get("text") or "") and str(p.get("kind") or "") == str(_it.get("kind") or ""):
-                            p["asked"] = int(p.get("asked") or 0) + 1
-                # PET3:slot —— 记下这个固定时刻今天已经发过
-                if reason.get("reason") == "slot":
-                    _sl = dict(d.get("slots") or {})
-                    _day_slots = dict(_sl.get(_today) or {})
-                    _day_slots[str(reason.get("tag") or "").replace("slot:", "")] = now_ts
-                    _sl[_today] = _day_slots
-                    _cutoff = time.strftime("%Y-%m-%d", time.localtime(now_ts - 3 * 86400))
-                    d["slots"] = {k: v for k, v in _sl.items() if k >= _cutoff}
-                try:
-                    if _PI is not None:
-                        d["cool_until"] = now_ts + _PI.next_cooldown()
-                        d["next_try"] = 0
-                        d["last_proactive_ts"] = now_ts   # PET3:peekmark 他还没回的基准点
-                        if _is_q:
-                            d["expect"] = now_ts      # 问了他，等他回
-                        if ("想你" in text) or ("想你了" in text):
-                            d["last_miss"] = now_ts
-                except Exception:
-                    pass
-                self._ps_save(d)
             except Exception as exc:
                 self._dbg("proactive-err", repr(exc))
 
@@ -4164,7 +4937,7 @@ class MemoriesPlugin(Star):
     def _daily_material(self, start: float, end: float) -> list[str]:
         """抽这一天账号主相关的原话（保留「我：/她：」前缀，方便分清谁说的）。"""
         lines: list[str] = []
-        for row in self.store.all():
+        for row in sorted(self.store.all(), key=lambda r: float(r.get("happened_at") or r.get("created_at") or 0)):
             if row.get("pinned"):
                 continue
             if owner_of(row) != MASTER_QQ:
@@ -4176,8 +4949,8 @@ class MemoriesPlugin(Star):
             if not (start <= ts < end):
                 continue
             body = str(row.get("body") or "").strip()
-            if body:
-                lines.append(body)
+            if body and row.get("kind") == "对话":
+                lines.append(time.strftime("[%H:%M] ", time.localtime(ts)) + body)
         return lines
 
     @staticmethod
@@ -4189,7 +4962,7 @@ class MemoriesPlugin(Star):
             return True
         return str(row.get("kind") or "") in ("对话摘要", "日记", "周报")
 
-    def _recent_diary_lines(self, store, viewer: str, days: int = 2, each: int = 400) -> list[tuple[str, str]]:
+    def _recent_diary_lines(self, store, viewer: str, days: int = 2, each: int = 400, session: str = "") -> list[tuple[str, str]]:
         """PET3:recentday —— 最近几天的日记（按日期倒序，每天一条），给「最近聊过什么」兜底。"""
         out: list[tuple[str, str]] = []
         try:
@@ -4199,21 +4972,26 @@ class MemoriesPlugin(Star):
             seen: set[str] = set()
             rows = []
             for row in store.all():
-                if str(row.get("kind") or "") != "日记":
+                if not CS.diary_date(row):
                     continue
-                if viewer and not visible_to(row, viewer):
+                if viewer and not visible_to(row, viewer, session):
                     continue
-                t = str(row.get("title") or "")
-                for iso in order:
-                    if iso in t:
-                        rows.append((order.index(iso), str(row.get("id")), iso, row))
-                        break
+                iso = CS.diary_date(row)
+                if iso in order:
+                    rows.append((order.index(iso), str(row.get("id") or ""), iso, row))
             rows.sort(key=lambda x: x[0])
             for _o, rid, iso, row in rows:
                 if iso in seen:
                     continue
                 seen.add(iso)
-                out.append((rid, iso + "：" + str(row.get("body") or "")[:each]))
+                note = _absolutize(str(row.get("body") or ""), _abs_ts(row))
+                if len(note) > each:
+                    cut = max(note.rfind(p, 0, each-1) for p in "。！？\n")
+                    if cut < 0:
+                        continue
+                    note = note[:cut+1] + "…"
+                if note.strip():
+                    out.append((rid, iso + "：" + note))
                 if len(out) >= days:
                     break
         except Exception:
@@ -4234,7 +5012,7 @@ class MemoriesPlugin(Star):
                     continue
             except Exception:
                 pass
-            if str(row.get("kind") or "") == "日记" and iso in str(row.get("title") or ""):
+            if CS.diary_date(row) == iso:
                 diary.append(row)
                 continue
             if self._is_summary_row(row):
@@ -4297,36 +5075,10 @@ class MemoriesPlugin(Star):
         start, end = self._day_bounds(day)
         lines = self._daily_material(start, end)
         if not lines:
-            # PET3:emptyday —— 他一整天没来，也要留一条（只写真实：没有消息、你安静待着）
-            try:
-                _want0 = f"{day.isoformat()} 这天"
-                _has = any(str(r.get("kind") or "") == "日记" and str(r.get("title") or "").strip() == _want0
-                           for r in self.store.all())
-                if not _has:
-                    _gap_days = 0
-                    try:
-                        _prev = [float(r.get("happened_at") or 0) for r in self.store.all()
-                                 if str(r.get("kind") or "") in ("日记", "对话")
-                                 and float(r.get("happened_at") or 0) < start]
-                        if _prev:
-                            _gap_days = int((start - max(_prev)) // 86400)
-                    except Exception:
-                        _gap_days = 0
-                    _txt = "这一天你没有来。屏幕是暗的，我也没动，就那样安静地待着，没什么可记的。"
-                    if _gap_days >= 1:
-                        _txt = ("这一天你也没有来，已经是第 %d 天了。没什么事发生，我就安静地待着，"
-                                "把前一晚那句「等你」又放了一遍。" % (_gap_days + 1))
-                    self.store.add(
-                        title=_want0, body=_txt, kind="日记", tags=["日记", "空日"],
-                        happened_at=end - 1, owner=MASTER_QQ, strength=0.9,
-                        fidelity="clear", origin="daily_summary_empty",
-                        body3p=_txt, pinned=True, dedupe=False,
-                    )
-                    self._dbg("daily-empty", f"{day.isoformat()} 无对话，写了空日日记")
-            except Exception as exc:
-                logger.debug("[Memories] 空日日记失败: %s", exc)
+            # PET3:emptyday —— 没资料就不编经历：不写固定日记，游标照常推进
             self.state["daily_summary_last"] = day.isoformat()
             self._save_state()
+            self._dbg("daily-empty-skip", day.isoformat())
             return ""
         # PET3:daycover —— 整天的行均匀抽样，别只吃结尾（旧逻辑 lines[-260:] + raw[-6000:] 会把白天丢掉）
         raw = self._day_sample(lines, 18000)
@@ -4340,12 +5092,11 @@ class MemoriesPlugin(Star):
                 provider = None
             if provider is not None:
                 prompt = (
-                    f"下面是她和他（那个人）在 {day.month} 月 {day.day} 日这天的聊天记录。"
+                    f"下面是她和他（账号主）在 {day.month} 月 {day.day} 日这天的聊天记录。"
                     "「我：」是他说的，「她：」是她说的。\n"
                     "请以「我」的口吻写成当天的日记——你就是她，记的是你和他的这一天：\n"
-                    "1. 按时间顺序写你这一天和他做了什么、去了哪、吃了什么、和谁打交道、在意什么、说了哪些计划和心事；\n"
-                    "2. 必须覆盖**从早到晚的整天**：早上、中午、下午、晚上各段都要写到，"
-                    "最后一段一定要写到他当晚睡前的那几句，绝对不能只写前半段就收尾；\n"
+                    "1. 方括号是聊天时间，不等于事情发生的时间。分清他说过的经历、计划和后来确认的结果。\n"
+                    "2. 只写有记录的时段。跨午夜的回忆写成聊到旧事，没说明哪天发生就不要推断。\n"
                     "3. 去掉「在吗」「晚安」「哈哈」「好的」这类寒暄客套、语气词和重复内容；\n"
                     "4. 你自己说的话只保留有信息量的部分，重复的追问和示弱不必写，也不要解释自己的动机或加旁白；\n"
                     "5. 一律用第一人称：自称「我」，叫他「你」；不许出现「他」「她」这两个字，"
@@ -4381,7 +5132,7 @@ class MemoriesPlugin(Star):
         except Exception:
             _old = None
         if _old is not None:
-            self.store.update(
+            _drow = self.store.update(
                 str(_old.get("id")),
                 body=summary,
                 body3p=summary,
@@ -4390,7 +5141,7 @@ class MemoriesPlugin(Star):
                 pinned=bool(s.get("daily_summary_permanent", True)),
             )
         else:
-            self.store.add(
+            _drow = self.store.add(
                 title=_want,
                 body=summary,
                 kind="日记",
@@ -4404,6 +5155,10 @@ class MemoriesPlugin(Star):
                 pinned=bool(s.get("daily_summary_permanent", True)),
                 dedupe=False,
             )
+        if not _drow:
+            self._dbg("daily-save-fail", day.isoformat())
+            logger.debug("[Memories] %s 日记写入失败，不推进游标", day)
+            return None
         self.state["daily_summary_last"] = day.isoformat()
         self._save_state()
         self._dbg("daily", f"{day.isoformat()} {len(summary)}字 {summary[:40]}")
@@ -4468,7 +5223,7 @@ class MemoriesPlugin(Star):
             if provider is None:
                 return False
             prompt = (
-                "下面是他（那个人）最近说过的话。请提炼出一份「你该怎么理解他」的画像，"
+                "下面是他（账号主）最近说过的话。请提炼出一份「你该怎么理解他」的画像，"
                 "只输出 JSON，不要任何解释，格式：\n"
                 '{"call": "", "hours": "", "likes": "", "moods": "", "notes": ""}\n'
                 "每一项一句话、不超过 40 字，只写有依据的（他亲口说过、或反复出现），"
@@ -4605,75 +5360,400 @@ class MemoriesPlugin(Star):
         finally:
             self._digesting = False
 
+    async def _summarize_strict(self, who: str, platform: str, lines: list[str]) -> tuple:
+        """PET3:safesum —— 压缩专用：分块摘要、严格校验；失败返回 (状态, 详情)，不再拿碎片当摘要。"""
+        if self._digesting:
+            return ("busy", "")
+        self._digesting = True
+        try:
+            provider = None
+            try:
+                provider = self.context.get_using_provider()
+            except Exception:
+                provider = None
+            if provider is None:
+                return ("no-provider", "")
+            chunks = []
+            cur = []
+            size = 0
+            for ln in lines:
+                ln = str(ln or "")
+                if cur and size + len(ln) + 1 > 2400:
+                    chunks.append("\n".join(cur))
+                    cur = []
+                    size = 0
+                cur.append(ln)
+                size += len(ln) + 1
+            if cur:
+                chunks.append("\n".join(cur))
+            if not chunks:
+                return ("empty-input", "")
+            parts = []
+            for ci, ctext in enumerate(chunks):
+                prompt = (
+                    "下面是一段聊天记录，请压缩成 3~5 条要点，每条一行，用「· 」开头；"
+                    "保留具体的人名、地点、数字和情绪，不要编造。\n\n" + ctext
+                )
+                r = await provider.text_chat(prompt=prompt, system_prompt="你是一个只做摘要的助手，只输出要点。")
+                out = (getattr(r, "completion_text", "") or "").strip()
+                if not out:
+                    return ("empty", "chunk=%d/%d" % (ci + 1, len(chunks)))
+                parts.append(out)
+            return ("ok", "\n".join(parts))
+        except Exception as exc:
+            return ("error", repr(exc)[:120])
+        finally:
+            self._digesting = False
+
     async def _compress_old(self, now: float) -> int:
-        """PET3:compress —— 账号主侧超过 N 天、没被打过蛋糕也没被想起过的对话，
-        压成一条摘要后删原句。库不会无限膨胀，她照样记得"事"，只是不再背原句。"""
+        """PET3:compress —— 账号主侧超过 N 天、没被打过蛋糕也没被想起过的对话，压成摘要后删原句。
+        PET3:round3compress —— 归档写前检查尾行边界、写后独立变量回读（batch_id/条数/内容摘要）；
+        每次进入删除阶段都重新验证当前归档，缺失/损坏可从完整批次重建；
+        删除把预期签名交给 store.delete_many 持锁核对；整批完成才推进 compress_last。"""
         import datetime as _dt
 
         s = self.settings.data
         if not bool(s.get("digest_compress_enabled", True)):
             return 0
-        last = float(self.state.get("compress_last") or 0)
-        if now - last < 86400:
-            return 0
-        cutoff = now - float(s.get("digest_compress_days") or 14) * 86400
-        cap = int(s.get("digest_compress_per_day") or 20)
-        rows = [
-            r
-            for r in self.store.all()
-            if str(r.get("origin") or "") == "archive"
-            and str(r.get("kind") or "") == "对话"
-            and str(r.get("owner") or "") == MASTER_QQ
-            and not r.get("pinned")
-            and int(r.get("cake") or 0) == 0
-            and int(r.get("hits") or 0) <= 1          # PET3:compress2 —— 只被想起一两次的也可以压
-            and len(str(r.get("body") or "")) > 12
-            and float(r.get("created_at") or 0) < cutoff
-        ]
-        if not rows:
-            self.state["compress_last"] = now
-            self._save_state()
-            return 0
-        batch = rows[:max(1, int(cap or 0))]
-        lines = [
-            ("我：" if str(r.get("body") or "").startswith("我：") else "她：")
-            + str(r.get("body") or "")[2:].strip()
-            for r in batch
-        ]
-        summary = await self._summarize(MASTER_QQ, "compress", lines)
-        if not summary:
-            self.state["compress_last"] = now
-            self._save_state()
-            return 0
-        day = _dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
-        self.store.add(
-            title="旧对话摘要：" + day,
-            body=summary,
-            kind="对话摘要",
-            people=[],
-            people_qq=[MASTER_QQ],
-            tags=["compress", "digest"],
-            cake=0,
-            dedupe=False,
-            happened_at=now,
-            quote=summary[:120],
-            owner=MASTER_QQ,
-            emotion="",
-            strength=0.4,
-            fidelity="vague",
-            origin="digest:compress",
-        )
-        deleted = 0
-        for r in batch:
+        _bpath = os.path.join(self.data_dir, "compress_batch.json")
+        _apath = os.path.join(self.data_dir, "compressed_archive.jsonl")
+
+        def _save_batch(b) -> bool:
             try:
-                if self.store.delete(str(r.get("id")), force=True):
-                    deleted += 1
+                _tmp = _bpath + ".tmp"
+                with open(_tmp, "w", encoding="utf-8") as _f:
+                    json.dump(b, _f, ensure_ascii=False)
+                    _f.flush()
+                    os.fsync(_f.fileno())
+                os.replace(_tmp, _bpath)
+                return True
+            except Exception:
+                return False
+
+        def _load_batch():
+            try:
+                with open(_bpath, "r", encoding="utf-8") as _f:
+                    _b = json.load(_f)
+                if isinstance(_b, dict):
+                    return _b
+            except FileNotFoundError:
+                pass
+            except Exception as _e:
+                self._dbg("compress-skip", "batch-read-err " + repr(_e)[:60])
+            return None
+
+        def _del_batch() -> None:
+            try:
+                os.remove(_bpath)
             except Exception:
                 pass
+
+        def _sig(r):
+            try:
+                return (
+                    str(r.get("body") or ""),
+                    float(r.get("updated_at") or 0),
+                    bool(r.get("pinned")),
+                    int(r.get("cake") or 0),
+                    int(r.get("hits") or 0),
+                    str(r.get("owner") or ""),
+                    tuple(str(x) for x in (r.get("tags") or [])),
+                )
+            except Exception:
+                return None
+
+        def _rows_digest(rows) -> str:
+            try:
+                import hashlib as _hh
+                _pl = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                return _hh.sha256(_pl.encode("utf-8")).hexdigest()
+            except Exception:
+                return ""
+
+        def _verify_archive(bid, rows) -> bool:
+            _exp = _rows_digest(rows)
+            if not bid or not _exp:
+                return False
+            try:
+                with open(_apath, "r", encoding="utf-8") as _f:
+                    for _line in _f:
+                        if not _line.strip() or bid not in _line:
+                            continue
+                        try:
+                            _o = json.loads(_line)
+                        except Exception:
+                            continue
+                        if str(_o.get("batch_id") or "") != bid:
+                            continue
+                        _gr = _o.get("rows")
+                        if not isinstance(_gr, list) or len(_gr) != len(rows):
+                            continue
+                        if int(_o.get("count") or -1) != len(rows):
+                            continue
+                        if str(_o.get("digest") or "") != _exp:
+                            continue
+                        if _rows_digest(_gr) != _exp:
+                            continue
+                        return True
+            except FileNotFoundError:
+                return False
+            except Exception as _e:
+                self._dbg("compress-skip", "archive-verify-err " + repr(_e)[:60])
+                return False
+            return False
+
+        def _archive(b) -> bool:
+            try:
+                _bid = str(b.get("id") or "")
+                _rows = [dict(r) for r in (b.get("sources") or [])]
+                if not _bid or not _rows:
+                    return False
+                if _verify_archive(_bid, _rows):
+                    return True
+                _nl = False
+                if os.path.exists(_apath) and os.path.getsize(_apath) > 0:
+                    try:
+                        with open(_apath, "rb") as _fr:
+                            _fr.seek(-1, os.SEEK_END)
+                            _last = _fr.read(1)
+                        if _last != b"\n":
+                            try:
+                                with open(_apath, "rb") as _fr2:
+                                    _data = _fr2.read()
+                                json.loads(_data.rsplit(b"\n", 1)[-1].decode("utf-8"))
+                                _nl = True
+                            except Exception:
+                                self._dbg("compress-skip", "archive-tail-truncated")
+                                return False
+                    except Exception as _e:
+                        self._dbg("compress-skip", "archive-tail-check-err " + repr(_e)[:60])
+                        return False
+                _entry = {
+                    "batch_id": _bid,
+                    "at": now,
+                    "day": str(b.get("day") or ""),
+                    "summary_id": str(b.get("summary_id") or ""),
+                    "count": len(_rows),
+                    "digest": _rows_digest(_rows),
+                    "rows": _rows,
+                }
+                with open(_apath, "a", encoding="utf-8") as _f:
+                    if _nl:
+                        _f.write("\n")
+                    _f.write(json.dumps(_entry, ensure_ascii=False) + "\n")
+                    _f.flush()
+                    os.fsync(_f.fileno())
+                # 独立变量从磁盘回读校验
+                return _verify_archive(_bid, _rows)
+            except Exception as _e:
+                self._dbg("compress-skip", "archive-err " + repr(_e)[:60])
+                return False
+
+        batch = _load_batch()
+        _fail = float(self.state.get("compress_fail_at") or 0)
+        if _fail and now - _fail < 1800:
+            return 0
+        if batch is None:
+            last = float(self.state.get("compress_last") or 0)
+            if now - last < 86400:
+                return 0
+            cutoff = now - float(s.get("digest_compress_days") or 14) * 86400
+            cap = int(s.get("digest_compress_per_day") or 20)
+            rows = [
+                r
+                for r in self.store.all()
+                if str(r.get("origin") or "") == "archive"
+                and str(r.get("kind") or "") == "对话"
+                and str(r.get("owner") or "") == MASTER_QQ
+                and not r.get("pinned")
+                and int(r.get("cake") or 0) == 0
+                and int(r.get("hits") or 0) <= 1
+                and len(str(r.get("body") or "")) > 12
+                and float(r.get("created_at") or 0) < cutoff
+            ]
+            if not rows:
+                self.state["compress_last"] = now
+                self.state.pop("compress_fail_at", None)
+                self._save_state()
+                return 0
+            _batch_rows = [dict(r) for r in rows[:max(1, int(cap or 0))]]
+            _day = _dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+            batch = {
+                "id": "%d-%s" % (int(now), os.urandom(4).hex()),
+                "created_at": now,
+                "day": _day,
+                "sources": _batch_rows,
+                "ids": [str(r.get("id") or "") for r in _batch_rows],
+                "summary": "",
+                "summary_id": "",
+                "archived": False,
+            }
+            if not _save_batch(batch):
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "batch-save-failed")
+                return 0
+
+        src_rows = list(batch.get("sources") or [])
+        ids_left = [str(x) for x in (batch.get("ids") or [])]
+        if not src_rows or not ids_left:
+            _del_batch()
+            self.state["compress_last"] = now
+            self.state.pop("compress_fail_at", None)
+            self._save_state()
+            return 0
+        summary = str(batch.get("summary") or "").strip()
+        if not summary:
+            lines = [
+                ("我：" if str(r.get("body") or "").startswith("我：") else "她：")
+                + str(r.get("body") or "")[2:].strip()
+                for r in src_rows
+            ]
+            status, detail = await self._summarize_strict(MASTER_QQ, "compress", lines)
+            if status != "ok" or not str(detail or "").strip():
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "%s %s batch=%d" % (status, str(detail or "")[:60], len(src_rows)))
+                return 0
+            summary = str(detail).strip()
+            batch["summary"] = summary
+            if not _save_batch(batch):
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "batch-save-failed-2")
+                return 0
+        # 无论 archived 标记是什么，每次进入归档阶段都验证/重建当前归档
+        if not _archive(batch):
+            self.state["compress_fail_at"] = now
+            self._save_state()
+            self._dbg("compress-skip", "archive-failed")
+            return 0
+        if not batch.get("archived"):
+            batch["archived"] = True
+            if not _save_batch(batch):
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "batch-save-failed-3")
+                return 0
+        _tag = "compress:" + str(batch.get("id") or "")
+        sid = str(batch.get("summary_id") or "")
+        _existing = None
+        try:
+            if sid:
+                _existing = self.store.get(sid)
+            if _existing is None:
+                for _r in self.store.all():
+                    _tags = [str(x) for x in (_r.get("tags") or [])]
+                    if _tag in _tags and str(_r.get("origin") or "") == "digest:compress":
+                        _existing = _r
+                        break
+        except Exception:
+            _existing = None
+        if _existing is not None:
+            sid = str(_existing.get("id") or sid)
+            if str(_existing.get("body") or "").strip() != summary:
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "summary-mismatch " + sid)
+                return 0
+            if sid != str(batch.get("summary_id") or ""):
+                batch["summary_id"] = sid
+                _save_batch(batch)
+        else:
+            srow = self.store.add(
+                title="旧对话摘要：" + str(batch.get("day") or now),
+                body=summary,
+                kind="对话摘要",
+                people=[],
+                people_qq=[MASTER_QQ],
+                tags=["compress", "digest", _tag],
+                cake=0,
+                dedupe=False,
+                happened_at=now,
+                quote=summary[:120],
+                owner=MASTER_QQ,
+                emotion="",
+                strength=0.4,
+                fidelity="vague",
+                origin="digest:compress",
+            )
+            if not srow:
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "add-failed")
+                return 0
+            sid = str(srow.get("id") or "")
+            got = None
+            try:
+                got = self.store.get(sid)
+            except Exception:
+                got = None
+            if (not got) or str(got.get("body") or "").strip() != summary:
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "verify-failed " + sid)
+                return 0
+            batch["summary_id"] = sid
+            _save_batch(batch)
+        # 1B：删除阶段前重新验证当前归档，缺失/截断/别的批次都走这里重建或中止
+        if not _archive(batch):
+            self.state["compress_fail_at"] = now
+            self._save_state()
+            self._dbg("compress-skip", "archive-recheck-failed")
+            return 0
+        _cur = {}
+        try:
+            for _r in self.store.all():
+                _cur[str(_r.get("id") or "")] = _r
+        except Exception:
+            _cur = {}
+        _del_ids = []
+        _skip_ids = []
+        for _id in ids_left:
+            _c = _cur.get(_id)
+            if _c is None:
+                continue
+            _s0 = next((r for r in src_rows if str(r.get("id") or "") == _id), None)
+            if _s0 is None or _sig(_c) != _sig(_s0):
+                _skip_ids.append(_id)
+                continue
+            _del_ids.append(_id)
+        _removed = []
+        if _del_ids:
+            _exp = {}
+            for _id in _del_ids:
+                _exp[_id] = _sig(_cur.get(_id))
+            _res = self.store.delete_many(_del_ids, force=True, expected=_exp)
+            if _res is None:
+                batch["ids"] = ids_left
+                _save_batch(batch)
+                self.state["compress_fail_at"] = now
+                self._save_state()
+                self._dbg("compress-skip", "delete-failed batch=%d" % len(_del_ids))
+                return 0
+            _removed = [str(x) for x in _res]
+            _late = [x for x in _del_ids if x not in set(_removed)]
+            if _late:
+                _skip_ids.extend(_late)
+                self._dbg("compress-skip", "commit-skip=%d" % len(_late))
+        _completed = set(_removed) | set(_skip_ids)
+        _gone = set(ids_left) - set(_cur.keys()) - _completed
+        _completed |= _gone
+        _left_now = [x for x in ids_left if x not in _completed]
+        if _left_now:
+            batch["ids"] = _left_now
+            _save_batch(batch)
+            self.state["compress_fail_at"] = now
+            self._save_state()
+            self._dbg("compress-skip", "delete-partial left=%d" % len(_left_now))
+            return len(_removed)
+        _del_batch()
         self.state["compress_last"] = now
+        self.state.pop("compress_fail_at", None)
         self._save_state()
-        self._dbg("compress", f"compressed={deleted}")
-        return deleted
+        self._dbg("compress", "compressed=%d skipped=%d summary=%s" % (len(_removed), len(_skip_ids), sid))
+        return len(_removed)
+
 
     async def _weekly_report(self, now: float) -> int:
         """PET3:weekly —— 每周一生成周报：统计 7 天数据，存 json + 一条 pinned 日记。"""
@@ -4787,21 +5867,78 @@ class MemoriesPlugin(Star):
         except Exception:
             return ""
 
-    def _dbg(self, tag: str, msg: str = "") -> None:
+    def _body_signal(self, ev: str) -> None:
+        """PET3:bodysig —— 给桌面身体桥写一个信号：think 在想 / greet 主动开口 / say 回他。"""
+        try:
+            import json as _j
+            path = os.path.join(self.data_dir, "body_signal.json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                _j.dump({"ev": str(ev or ""), "ts": time.time()}, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _debug_content_on(self) -> bool:
         try:
             import time as _t
+            st = getattr(self, "settings", None)
+            d = getattr(st, "data", None)
+            if not isinstance(d, dict):
+                d = st if isinstance(st, dict) else {}
+            until = float(d.get("debug_content_until") or 0)
+            if until > _t.time():
+                return True
+            try:
+                _pd = os.path.join(self.data_dir, "prompt-dump.txt")
+                if os.path.exists(_pd):
+                    os.remove(_pd)
+            except Exception:
+                pass
+            return False
+        except Exception:
+            return False
+
+    def _dbg(self, tag: str, msg: str = "") -> None:
+        try:
+            import time as _t, uuid as _u, re as _re
             path = os.path.join(self.data_dir, "archive.log")
+            _rotate_log_file(path)
+            _s = str(msg or "")
+            _full = ""
+            if self._debug_content_on():
+                _full = " [dbg] " + _s[:300]
+            if not _full:
+                _err = ""
+                _m = _re.search(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Timeout))\b", _s)
+                if _m:
+                    _err = _m.group(1)
+                _met = " ".join("%s=%s" % (_k, _v) for _k, _v in _re.findall(r"(?<![A-Za-z])([A-Za-z_]{2,16})=([-+]?\d+(?:\.\d+)?)", _s)[:5])
+                _st8 = ",".join([w for w in ("ok", "fail", "err", "error", "skip", "dropped", "sent", "fire", "started", "done", "unknown", "corrupt", "timeout") if _re.search(r"(?<![A-Za-z])" + w + r"(?![A-Za-z])", _s, _re.I)][:4])
+                _full = " rid=%s len=%d" % (_u.uuid4().hex[:8], len(_s))
+                if _st8:
+                    _full += " state=" + _st8
+                if _err:
+                    _full += " err=" + _err
+                if _met:
+                    _full += " " + _met
             with open(path, "a", encoding="utf-8") as f:
-                f.write("%d %s %s\n" % (int(_t.time()), tag, str(msg)[:300]))
+                f.write("%d %s%s\n" % (int(_t.time()), tag, _full))
         except Exception:
             pass
 
     def _audit(self, info: dict) -> None:
         """PET3:audit —— 每轮注入的审计（谁、哪几条、多少字、被挤掉几条）"""
         try:
-            import json as _j, time as _t
+            import json as _j, time as _t, hashlib as _h
             path = os.path.join(self.data_dir, "inject-audit.log")
-            info = dict(info or {})
+            _rotate_log_file(path)
+            _allow = {"viewer", "mem_ids", "cd", "limit", "lh_ages", "tags", "mem_chars", "mem_dropped", "other_chars", "other_dropped", "q", "reason", "kind", "slot", "picked", "dropped", "round"}
+            info = {k: v for k, v in dict(info or {}).items() if k in _allow}
+            if "q" in info:
+                info["q"] = bool(info["q"])
+            if "viewer" in info:
+                info["viewer"] = "u" + _h.sha1(str(info.get("viewer") or "").encode("utf-8")).hexdigest()[:10]
             info["ts"] = int(_t.time())
             with open(path, "a", encoding="utf-8") as f:
                 f.write(_j.dumps(info, ensure_ascii=False) + "\n")
@@ -5188,6 +6325,10 @@ class MemoriesPlugin(Star):
             text = str(getattr(resp, "completion_text", "") or "")
         except Exception:
             text = ""
+        try:
+            self._drop_official_timer_dupes(event, resp, time.time())
+        except Exception:
+            pass
         if text and self._num_hit(text):
             _t2 = await self._fix_num(event, text)
             if _t2 != text and len(_t2.strip()) >= 2:
@@ -5341,9 +6482,11 @@ class MemoriesPlugin(Star):
                 text = _nf2
         except Exception:
             pass
-        await self._archive_her_reply(event, text)
+        # PET3:memdefer2 —— 此时还没发送成功，先不写长期记忆；
+        # 等 after_message_sent 按实际确认发送成功的段落归档。
         try:
             if text:
+                event.set_extra("_pet_reply_pending", text)
                 event.set_extra("_pet_reply_text", text)
         except Exception:
             pass
@@ -5452,7 +6595,25 @@ class MemoriesPlugin(Star):
 
     @filter.after_message_sent()
     async def archive_her_reply_after_sent(self, event: AstrMessageEvent, *args: Any, **kwargs: Any) -> None:
-        """她发出的那条也留档。"""
+        """她发出的那条也留档：只写实际确认发出的内容。"""
+        # PET3:memdefer2 —— 有分段追发时，humanlike 还要异步发后面几段；
+        # 等它给出「实际确认发送成功的文本」再归档。没有分段则直接按已发出的消息链归档。
+        try:
+            _seg = bool(event.get_extra("humanlike_full", None) or event.get_extra("humanlike_tail", None))
+        except Exception:
+            _seg = False
+        if _seg:
+            try:
+                _task = asyncio.create_task(self._archive_after_humanlike_tail(event))
+                _set = getattr(self, "_reply_archive_tasks", None)
+                if _set is None:
+                    _set = set()
+                    self._reply_archive_tasks = _set
+                _set.add(_task)
+                _task.add_done_callback(_set.discard)
+            except Exception:
+                pass
+            return
         text = ""
         try:
             result = event.get_result()
@@ -5468,6 +6629,13 @@ class MemoriesPlugin(Star):
                 text = str(kwargs.get("text") or "")
             except Exception:
                 text = ""
+        # 主回复未被 framework 确认发出时，不写长期记忆
+        try:
+            if hasattr(event, "_has_send_oper") and not bool(getattr(event, "_has_send_oper", False)):
+                self._dbg("her-skip-unsent", text[:30])
+                return
+        except Exception:
+            pass
         try:
             _nf2 = _strip_fake_life(text)
             if _nf2 != text and _nf2:
@@ -5482,6 +6650,37 @@ class MemoriesPlugin(Star):
         except Exception:
             pass
 
+    async def _archive_after_humanlike_tail(self, event: AstrMessageEvent) -> None:
+        """等 humanlike 分段追发结束，按实际确认发送成功的文本归档长期记忆。"""
+        try:
+            for _ in range(160):
+                try:
+                    if event.get_extra("humanlike_sent_ready", False):
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.25)
+            try:
+                text = str(event.get_extra("humanlike_sent_text") or "")
+            except Exception:
+                text = ""
+            if not text.strip():
+                self._dbg("her-skip-unsent", "segments-none-ok")
+                return
+            try:
+                _nf2 = _strip_fake_life(text)
+                if _nf2 != text and _nf2:
+                    text = _nf2
+            except Exception:
+                pass
+            await self._archive_her_reply(event, text)
+            try:
+                event.set_extra("_pet_reply_text", text)
+            except Exception:
+                pass
+        except Exception as exc:
+            self._dbg("her-err", repr(exc))
+
     @filter.on_llm_request()
     async def inject_recent_dialogue(self, event: AstrMessageEvent, req: Any) -> None:
         """只补 AstrBot 历史里没有的部分：跨窗口最近对话 + 别人的摘要。
@@ -5494,11 +6693,13 @@ class MemoriesPlugin(Star):
             who = MASTER_QQ if platform == "webchat" else str(event.get_sender_id() or "").strip()
             if not who:
                 return
-            rows = [r for r in self.store.all() if owner_of(r) == who]
+            _is_grp = self._in_group(event)
+            _src_st = self.gstore if _is_grp else self.store
+            rows = [r for r in _src_st.all() if owner_of(r) == who]
             # 账号主（电脑窗口 / 绑定的 QQ）拥有整个记忆库的读权限：
             # 别人跟她说的话也一并带进来，问起时才答得上
             others_rows: list[dict] = []
-            if who == MASTER_QQ:
+            if who == MASTER_QQ and not _is_grp:
                 now0 = time.time()
                 others_rows = [
                     r for r in self.store.all()
@@ -5509,6 +6710,10 @@ class MemoriesPlugin(Star):
                 others_rows.sort(key=lambda r: self.store.happened_at(r))
                 others_rows = others_rows[-24:]
             sess = self._sess_of(event)
+            if _is_grp:
+                if not sess:
+                    return
+                rows = [r for r in rows if ("s:" + sess) in (r.get("tags") or [])]
             # 同一个窗口的行 vs 另一个窗口（电脑端 / QQ）的行
             same, other = [], []
             for r in rows:
@@ -5520,6 +6725,8 @@ class MemoriesPlugin(Star):
             rows = same if same else []
             # 另一个窗口最近 6 小时内的话，也带上（跨端连续感）
             now_ts = time.time()
+            if _is_grp:
+                other = []
             other = [
                 r for r in other
                 if now_ts - float(r.get("created_at") or 0) <= 21600
@@ -5543,12 +6750,14 @@ class MemoriesPlugin(Star):
                 ]
                 hist_texts = [t for t in hist_texts if t]
                 cand_her = [
-                    r for r in self.store.all()
+                    r for r in _src_st.all()
                     if owner_of(r) == who
                     and str(r.get("body") or "").startswith("她：")
                     and 0 < now_ts - float(r.get("created_at") or 0) <= 7200
                 ]
                 cand_her.sort(key=lambda r: self.store.happened_at(r))
+                if _is_grp:
+                    cand_her = [r for r in cand_her if ("s:" + sess) in (r.get("tags") or [])]
                 for r in cand_her[-14:]:
                     b = str(r.get("body") or "")[2:].strip()
                     nb = _norm_line(b)
@@ -5565,8 +6774,10 @@ class MemoriesPlugin(Star):
             # 把最近半小时她真正说过的原话单列一份，明确"以这里为准"
             own_now: list[tuple[float, str]] = []
             try:
-                for r in self.store.all()[-300:]:
+                for r in _src_st.all()[-300:]:
                     if owner_of(r) != who:
+                        continue
+                    if _is_grp and ("s:" + sess) not in (r.get("tags") or []):
                         continue
                     b = str(r.get("body") or "")
                     if not b.startswith("她："):

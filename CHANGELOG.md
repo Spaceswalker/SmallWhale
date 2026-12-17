@@ -1,5 +1,27 @@
 # 更新日志
 
+## v0.2.1 — 2026-12-17
+
+同步自用版相较 v1.1.3 的更新，并加入 Live2D 接口源码。
+
+**记忆与陪伴**
+- 记忆插件同步最新的时间线、日程、提前提醒、免打扰顺延、改期/取消与备注去重逻辑
+- 新增陪伴与连续性模块：`companion.py`、`continuity.py`、`life_events.py`、`listening.py`、`stories.py`
+- 同步主动消息的未答限制与互动节奏修复
+- 移除硬编码账号、本机路径与个人文案，改用环境变量和通用机制
+
+**工具与桥接**
+- `astrbot_plugin_dsh_bridge` 与 `bridge/` 同步新版工具桥能力与修复
+- `astrbot_plugin_video_bridge` 同步缓存与失败提示修复
+
+**Live2D**
+- 新增 `live2d/`：Jingyu Live2D Agent 1.4.0-beta.3 的接口源码（MIT）
+- 不含角色模型、贴图、表情、Cubism Core 或个人运行数据；模型需自行获取
+- 来源与许可说明见 `live2d/README.md`、`live2d/THIRD-PARTY.txt` 与根目录 `THIRD-PARTY.md`
+
+**仓库整理**
+- 文档版本更新为 v0.2.1；Live2D 接口源码按上游要求保留版权与第三方许可说明
+
 ## v1.1.3 — 2026-12-10
 
 记忆与工具层的一次大改，旧版完整保留在 `V0.1.0/`。

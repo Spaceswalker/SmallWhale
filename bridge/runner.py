@@ -125,6 +125,17 @@ def append_note(task, result, ok=True):
     try:
         with open(NOTES, "a", encoding="utf-8") as f:
             f.write(line)
+        _trim_notes()
+    except Exception:
+        pass
+
+
+def _trim_notes(keep=120):
+    try:
+        lines = [l for l in open(NOTES, encoding="utf-8").read().splitlines() if l.strip()]
+        if len(lines) > keep:
+            with open(NOTES, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines[-keep:]) + "\n")
     except Exception:
         pass
 

@@ -1,7 +1,6 @@
 """给模型用的三个工具：记住一件事、调整蛋糕、想起一些事。"""
 
 from __future__ import annotations
-import os
 
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -173,6 +172,8 @@ class MemoryNoteTool(FunctionTool):
             strength=strength_val,
             fidelity=fid,
         )
+        if not row:
+            return "没记住：记忆库写盘出错了，这条先不记。"
         if callable(self.after_add):
             try:
                 self.after_add(row)
@@ -309,3 +310,69 @@ class MemoryRecallTool(FunctionTool):
             lines.append(f"- {row.get('title')}（{kind}｜{cake_text(cake)}）：{row.get('body')}")
             self.store.touch(str(row.get("id")))
         return "\n".join(lines)
+
+
+@dataclass
+class BodyExpressTool(FunctionTool):
+    """PET3:bodytool —— 让她能主动控制桌面 Live2D 形象的表情。"""
+    name: str = "body_express"
+    description: str = (
+        "你有桌面 Live2D 形象。想让他看见你的表情时用这个。"
+        "可选 happy 笑 / shy 害羞 / excited 兴奋 / thinking 想事情 / sleepy 困 / proud 得意 / "
+        "sad 难过 / annoyed 不高兴 / surprised 惊讶 / greeting 打招呼 / playful 狡黠 / "
+        "neutral 平静 / flustered 慌 / confused 疑惑 / pout 撇嘴。"
+        "一次回复最多调一次；只在情绪真的够、或者你想让他看见的时候调。"
+        "调完直接说你要说的话，别把动作说出来（不要写「我笑了一下」）。"
+    )
+    parameters: dict = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "emotion": {"type": "string", "description": "十五种之一，小写英文"},
+                "intensity": {"type": "number", "description": "0.4~1，越大动得越明显，一般 0.7"},
+            },
+            "required": ["emotion"],
+        }
+    )
+    signal_path: str = field(default="", repr=False)
+
+    async def run(self, event, emotion: str = "neutral", intensity: float = 0.7) -> str:
+        import json as _json
+        import time as _time
+        import urllib.request as _url
+        emo = str(emotion or "").strip().lower()
+        allowed = ("happy", "shy", "excited", "thinking", "sleepy", "proud", "sad",
+                   "annoyed", "surprised", "greeting", "playful", "neutral", "flustered",
+                   "confused", "pout")
+        if emo not in allowed:
+            emo = "neutral"
+        try:
+            k = float(intensity)
+        except Exception:
+            k = 0.7
+        k = max(0.35, min(1.0, k))
+        body = _json.dumps({"emotion": emo, "intensity": k}).encode("utf-8")
+        req = _url.Request(
+            "http://127.0.0.1:61943/mood", data=body, method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        ok = False
+        try:
+            with _url.urlopen(req, timeout=2.5) as resp:
+                ok = resp.status == 200
+        except Exception:
+            ok = False
+        # 告诉身体桥：这一下是她自己动的，别急着覆盖（只有表情请求真的成功才写）
+        if ok and self.signal_path:
+            try:
+                import io
+                with io.open(self.signal_path, "w", encoding="utf-8") as fh:
+                    fh.write(_json.dumps({"ev": "express", "ts": _time.time()}))
+            except Exception as _se:
+                try:
+                    print("[memories] body signal write failed: %r" % (_se,))
+                except Exception:
+                    pass
+        if ok:
+            return "（身体已经换好表情了。别把这个动作说出来，直接说你的话。）"
+        return "（身体那边没连上，你就当作没做这个动作，别跟他提。）"

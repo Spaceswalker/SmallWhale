@@ -8,6 +8,8 @@ import subprocess
 import time
 
 PS = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.Windows.Forms
 $sig = @"
@@ -41,10 +43,15 @@ $procs | ForEach-Object { "PROC:::$_" }
 def _ps():
     out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS],
                          capture_output=True, timeout=25)
-    txt = out.stdout.decode("utf-8", errors="replace")
-    if "FOREGROUND:::" not in txt:
-        txt = out.stdout.decode("gbk", errors="replace")
-    return txt
+    raw = out.stdout or b""
+    for enc in ("utf-8", "gbk"):
+        try:
+            cand = raw.decode(enc)
+        except Exception:
+            continue
+        if "FOREGROUND:::" in cand:
+            return cand
+    return raw.decode("utf-8", errors="replace")
 
 
 # —— 归类 ——

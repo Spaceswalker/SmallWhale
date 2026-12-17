@@ -102,7 +102,7 @@ You install both yourself, under their own terms. This repository contains **no 
 
 - A working LLM API (any OpenAI-compatible endpoint) configured as an AstrBot provider
 - A QQ account for the bot (a spare one is recommended) plus a NapCat login
-- Optional: a Live2D model of your own, if you want her to have a face on your desktop. This repository contains no model files, textures or Live2D integration code.
+- Optional: a Live2D model of your own, if you want her to have a face on your desktop. This repository includes the Live2D interface source under `live2d/`, but no model files, textures or Cubism Core.
 
 ---
 

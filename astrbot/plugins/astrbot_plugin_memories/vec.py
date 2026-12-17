@@ -131,13 +131,106 @@ def _memo_text(row) -> str:
     return " ".join(b.split())[:180]
 
 
+_SIGS_PATH = os.path.join(_DATA_DIR, "vec_sigs.json")
+_sigs: dict = {}
+_loaded = False
+
+
+def _model_tag() -> str:
+    try:
+        _st = os.stat(_MODEL_ONNX)
+        return "%s:%d:%d" % (os.path.basename(_MODEL_DIR), int(_st.st_mtime), int(_st.st_size))
+    except Exception:
+        return "model-unknown"
+
+
+def _sig_of(row) -> str:
+    import hashlib
+    return hashlib.sha1(_memo_text(row).encode("utf-8")).hexdigest()
+
+
+def _load_sigs():
+    try:
+        with open(_SIGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return True, {}
+    except Exception:
+        return False, {}
+    if not isinstance(data, dict):
+        return False, {}
+    if str(data.get("model") or "") != _model_tag():
+        return False, {}
+    sigs = data.get("sigs")
+    if not isinstance(sigs, dict):
+        return False, {}
+    return True, {str(k): str(v) for k, v in sigs.items()}
+
+
+def _load_index_locked() -> None:
+    """首次使用时把 npy / ids / 签名读进内存。索引坏了或模型换了就清空，由调用方重建。"""
+    global _matrix, _ids, _sigs, _loaded
+    if _loaded:
+        return
+    ok_sigs, sigs = _load_sigs()
+    rebuild = not ok_sigs
+    _sigs = sigs
+    if _matrix is None:
+        m = None
+        ids = []
+        if os.path.isfile(_IDX_PATH) and not rebuild:
+            try:
+                ld = np.load(_IDX_PATH)
+                if isinstance(ld, np.ndarray) and ld.ndim == 2 and ld.shape[1] == _DIM:
+                    with open(_IDS_PATH, "r", encoding="utf-8") as f:
+                        stored = json.load(f)
+                    if isinstance(stored, list) and len(stored) == ld.shape[0]:
+                        m = ld.astype(np.float32, copy=False)
+                        ids = [str(x) for x in stored]
+            except Exception:
+                m = None
+        if os.path.isfile(_IDX_PATH) and m is None:
+            rebuild = True
+        if rebuild:
+            _matrix = np.zeros((0, _DIM), dtype=np.float32)
+            _ids = []
+            _sigs = {}
+        else:
+            _matrix = m if m is not None else np.zeros((0, _DIM), dtype=np.float32)
+            _ids = ids
+    if (
+        not isinstance(_matrix, np.ndarray)
+        or _matrix.ndim != 2
+        or _matrix.shape[1] != _DIM
+        or _matrix.shape[0] != len(_ids)
+    ):
+        _matrix = np.zeros((0, _DIM), dtype=np.float32)
+        _ids = []
+        _sigs = {}
+    _loaded = True
+
+
+def _embed_batched(texts):
+    out = []
+    for i in range(0, len(texts), 64):
+        b = embed(texts[i : i + 64])
+        if b is None:
+            return None
+        out.append(b)
+    if not out:
+        return None
+    return np.concatenate(out, axis=0)
+
+
 def _flush_locked() -> bool:
-    """把内存矩阵与 id 列表落盘。返回是否成功。"""
+    """把内存矩阵、id 列表与内容签名落盘。返回是否成功。"""
     global _dirty, _flushed_len, _last_flush
     try:
         np.save(_IDX_PATH, _matrix)
         with open(_IDS_PATH, "w", encoding="utf-8") as f:
             json.dump(_ids, f)
+        with open(_SIGS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"model": _model_tag(), "sigs": _sigs}, f)
         _dirty = False
         _flushed_len = len(_ids)
         _last_flush = time.time()
@@ -147,48 +240,61 @@ def _flush_locked() -> bool:
 
 
 def add_many(rows_iter) -> int:
-    """PET3:vecinc —— 只把新行的向量追加进内存矩阵，不写盘；真正落盘由 maybe_flush 节流。"""
-    global _matrix, _ids, _dirty, _flushed_len, _last_flush
+    """把新行/改过内容的行增量写进内存矩阵，不落盘；真正落盘由 maybe_flush 节流。"""
+    global _matrix, _ids, _dirty, _flushed_len, _last_flush, _sigs
     if not enabled() or not _load():
         return 0
     rows = list(rows_iter)
     if not rows:
         return 0
+    cur = {}
+    for r in rows:
+        mid = str(r.get("id") or "")
+        if mid and mid not in cur:
+            cur[mid] = r
+    if not cur:
+        return 0
     with _lock:
-        if _matrix is None:
-            if os.path.isfile(_IDX_PATH):
-                try:
-                    _matrix = np.load(_IDX_PATH)
-                except Exception:
-                    _matrix = None
-            if _matrix is None or _matrix.ndim != 2:
-                _matrix = np.zeros((0, _DIM), dtype=np.float32)
-                _ids = []
-            elif os.path.isfile(_IDS_PATH):
-                try:
-                    with open(_IDS_PATH, "r", encoding="utf-8") as f:
-                        stored = json.load(f)
-                    if len(stored) == _matrix.shape[0]:
-                        _ids = list(stored)
-                        _flushed_len = len(_ids)
-                        _last_flush = time.time()
-                except Exception:
-                    pass
-        existing = set(_ids)
-        need = [r for r in rows if str(r.get("id")) not in existing]
+        _load_index_locked()
+        pos = {mid: i for i, mid in enumerate(_ids)}
+        need = []
+        assign = {}
+        for mid, r in cur.items():
+            sig = _sig_of(r)
+            old = _sigs.get(mid)
+            if mid not in pos:
+                need.append((mid, r, sig))
+            elif old is None:
+                # PET3:vecsig —— 缺签名不等于最新：重算向量，成功后才提交签名
+                need.append((mid, r, sig))
+            elif old != sig:
+                need.append((mid, r, sig))
+        changed = False
+        if assign:
+            _sigs.update(assign)
+            changed = True
         if not need:
+            if changed:
+                _dirty = True
             return 0
-        texts = [_memo_text(r) for r in need]
-        try:
-            batch = embed(texts)
-        except Exception:
-            batch = None
+        batch = _embed_batched([_memo_text(r) for _, r, _ in need])
         if batch is None:
+            if changed:
+                _dirty = True
             return 0
-        _matrix = (
-            np.concatenate([_matrix, batch], axis=0) if _matrix.shape[0] else batch
-        )
-        _ids.extend(str(r.get("id")) for r in need)
+        new_ids = []
+        new_vecs = []
+        for (mid, r, sig), vec in zip(need, batch):
+            if mid in pos:
+                _matrix[pos[mid]] = vec
+            else:
+                new_ids.append(mid)
+                new_vecs.append(vec)
+            _sigs[mid] = sig
+        if new_ids:
+            addm = np.asarray(new_vecs, dtype=np.float32)
+            _matrix = np.concatenate([_matrix, addm], axis=0) if _matrix.shape[0] else addm
+            _ids.extend(new_ids)
         _dirty = True
         return len(need)
 
@@ -211,54 +317,59 @@ def maybe_flush(force: bool = False) -> bool:
 
 
 def ensure_index(rows_iter) -> tuple[int, int]:
-    """增量构建向量索引。rows_iter 一次性迭代器。返回 (已索引数, 库总数)。"""
-    global _matrix, _ids, _dirty, _flushed_len, _last_flush
+    """增量构建向量索引。按 id + 内容签名判断：删除行剔除，改过内容的行重算向量。"""
+    global _matrix, _ids, _dirty, _flushed_len, _last_flush, _sigs
     if not enabled() or not _load():
         return 0, 0
     rows = list(rows_iter)
+    cur = {}
+    for r in rows:
+        mid = str(r.get("id") or "")
+        if mid and mid not in cur:
+            cur[mid] = r
     with _lock:
-        stored_ids = []
-        try:
-            with open(_IDS_PATH, "r", encoding="utf-8") as f:
-                stored_ids = json.load(f)
-        except Exception:
-            stored_ids = []
-        cur_ids = {str(r.get("id")) for r in rows}
-        if _matrix is None:
-            if os.path.isfile(_IDX_PATH):
-                try:
-                    _matrix = np.load(_IDX_PATH)
-                except Exception:
-                    _matrix = None
-            if _matrix is not None and _matrix.ndim == 2 and len(stored_ids) == _matrix.shape[0]:
-                _ids = list(stored_ids)
-                _flushed_len = len(_ids)
-                _last_flush = time.time()
-        if _matrix is None:
-            _matrix = np.zeros((0, _DIM), dtype=np.float32)
-            _ids = []
-        # 删掉已不在库里的行
-        keep = [i for i, mid in enumerate(_ids) if mid in cur_ids]
-        _ids = [_ids[i] for i in keep]
-        if keep:
-            _matrix = _matrix[keep]
-        else:
-            _matrix = np.zeros((0, _DIM), dtype=np.float32)
-        existing = set(_ids)
-        need = [r for r in rows if str(r.get("id")) not in existing]
+        _load_index_locked()
+        seen = set()
+        keep = []
+        dropped = False
+        for i, mid in enumerate(_ids):
+            if mid in seen or mid not in cur:
+                dropped = True
+                continue
+            seen.add(mid)
+            old = _sigs.get(mid)
+            if old is None or old != _sig_of(cur[mid]):
+                # PET3:vecsig —— 缺签名或正文变了：旧向量不可信，剔除后重算
+                dropped = True
+                continue
+            keep.append(i)
+        if dropped:
+            if keep:
+                _matrix = _matrix[keep]
+                _ids = [_ids[i] for i in keep]
+            else:
+                _matrix = np.zeros((0, _DIM), dtype=np.float32)
+                _ids = []
+            _dirty = True
+        for mid in [m for m in _sigs if m not in cur]:
+            del _sigs[mid]
+            _dirty = True
+        pos = {mid: i for i, mid in enumerate(_ids)}
+        need = []
+        for mid, r in cur.items():
+            sig = _sig_of(r)
+            if mid in pos:
+                # 走到这里签名必然匹配（缺签名行已在上面剔除）
+                continue
+            need.append((mid, r, sig))
         if need:
-            texts = [_memo_text(r) for r in need]
-            try:
-                batch = embed(texts)
-            except Exception:
-                batch = None
+            batch = _embed_batched([_memo_text(r) for _, r, _ in need])
             if batch is not None:
-                _matrix = (
-                    np.concatenate([_matrix, batch], axis=0)
-                    if _matrix.shape[0]
-                    else batch
-                )
-                _ids.extend(str(r.get("id")) for r in need)
+                addm = np.asarray(batch, dtype=np.float32)
+                _matrix = np.concatenate([_matrix, addm], axis=0) if _matrix.shape[0] else addm
+                _ids.extend(mid for mid, _, _ in need)
+                for mid, r, sig in need:
+                    _sigs[mid] = sig
                 _dirty = True
         if _dirty:
             _flush_locked()

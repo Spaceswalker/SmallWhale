@@ -67,8 +67,18 @@ def _find_bvid(text: str) -> str:
 
 def _load_card(bvid: str) -> dict:
     try:
-        return (json.load(open(CACHE, encoding="utf-8")) or {}).get(bvid) or {}
+        if BRIDGE not in sys.path:
+            sys.path.insert(0, BRIDGE)
+        import run_job  # type: ignore
+        return run_job.get_cached(bvid)
     except Exception:
+        try:
+            hit = (json.load(open(CACHE, encoding="utf-8")) or {}).get(bvid) or {}
+            at = float(hit.get("_at"))
+            if time.time() - at < 7 * 86400:
+                return hit
+        except Exception:
+            pass
         return {}
 
 
@@ -193,6 +203,7 @@ class VideoBridge(Star):
                     card = await asyncio.wait_for(asyncio.to_thread(_job, bvid), timeout=150)
                 except asyncio.TimeoutError:
                     card = {"ok": False, "err": "timeout"}
+                    logger.warning("[video] job timeout for %s; background task continues and cache will refresh", bvid)
                 except Exception as exc:
                     card = {"ok": False, "err": repr(exc)}
             rendered = _render(card)

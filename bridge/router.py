@@ -4,6 +4,8 @@
 阶段一规则：
   run     —— 明确的指派 + 可执行对象（文件/目录/代码/报错/日志/网页/这台电脑…）
   confirm —— 明确指派，但内容涉及写/删/装/改（阶段一不执行，只回一句等确认）
+  danger  —— 删/卸载/注册表/格式化（拒绝执行）
+  ask     —— 有"帮我/你去…"的指派口气，但缺动作词也缺对象（"帮我弄一下"）→ 先问一句
   chat    —— 其余全部当聊天，绝不打扰
 
 用法：
@@ -69,7 +71,7 @@ _FINDCMD = re.compile(r"(找一下|找找|翻一下|翻翻|查一下|查查|看�
                       r".{0,14}?(文件|文件夹|目录|内容|代码|txt|docx|doc|pdf|csv|zip|压缩包|桌面|下载)")
 
 def route(raw):
-    """返回 dict(act, task, reason)。act ∈ {run, confirm, chat}"""
+    """返回 dict(act, task, reason)。act ∈ {run, confirm, danger, ask, chat}"""
     text = _norm(raw)
     # 回顾/反问句（"你不是帮我改了文件了吗"）问的是过去，不该触发文件操作
     if _RETRO.search(text) and not _COMMANDY.search(text) and not _FINDCMD.search(text):
@@ -95,7 +97,13 @@ def route(raw):
         return {"act": "danger", "task": text, "reason": "danger"}
     if write and (assigned or path_like):
         return {"act": "confirm", "task": text, "reason": "write_intent"}
+    # PET3:gray2 有动作词但完全没说对象、句子又很短（"帮我看看"）→ 先问一句
+    if assigned and act_word and not obj and not path_like and len(text) <= 8:
+        return {"act": "ask", "task": text, "reason": "vague_target"}
     if not (assigned and (act_word or obj)):
+        if assigned:
+            # PET3:gray 只有"使唤的口气"，看不出要查还是改、也没说对象 → 先问一句，不要装没听见
+            return {"act": "ask", "task": text, "reason": "vague_assign"}
         return {"act": "chat", "task": "", "reason": "not_assigned"}
     return {"act": "run", "task": text, "reason": "assigned_read"}
 

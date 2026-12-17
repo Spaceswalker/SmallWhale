@@ -1,6 +1,6 @@
 # 第三方组件、出处与署名
 
-本仓库**不整包转发**下面这些上游项目，只提供我们自己的代码与说明。使用前请按各自协议自行获取。
+下面这些运行时上游项目**不整包转发**，只提供我们自己的代码与说明；`live2d/` 目录收录了第三方 Live2D 接口源码（见第四节）。使用前请按各自协议自行获取。
 下面把「哪些是我们的、哪些是别人的、别人是谁」逐项写清。
 
 ## 一、运行时依赖（本仓库不含其源码）
@@ -50,17 +50,17 @@
 
 ## 四、模型与素材
 
-本仓库不含任何模型、贴图、表情文件，也不含 Live2D 相关代码。
+本仓库不含任何角色模型、贴图、表情、Cubism Core 或个人模型配置。`live2d/` 收录了第三方 Live2D 接口源码：Jingyu Live2D Agent 1.4.0-beta.3（MIT），上游见 <https://github.com/InariNGT-Ofiicial/jingyu-live2d-agent>；上游许可与第三方许可快照见 `live2d/LICENSE`、`live2d/THIRD-PARTY.txt` 与 `live2d/licenses/`。其贡献者与版权信息保留在 `live2d/README.md` 等原文件中。
 
 本仓库不包含也不分发任何角色模型、贴图或 Cubism Core；如需 Live2D 桌宠，请使用你有权使用的模型并遵守其授权。
 
 ## 五、本仓库原创部分
 
-`astrbot/plugins/` 下除 `astrbot_plugin_memories` 之外的三个插件（`astrbot_plugin_forward`、`astrbot_plugin_ocr`、`astrbot_plugin_video_bridge`）、`astrbot/persona/banned-phrases.md`、`scripts/`、`docs/`、根目录的 README 与示例配置，均为 **XiaoJing contributors** 原创，按本仓库 `LICENSE`（MIT）发布。
+除 `live2d/` 收录的第三方代码外，`astrbot/plugins/` 下除 `astrbot_plugin_memories` 之外的插件（`astrbot_plugin_dsh_bridge`、`astrbot_plugin_forward`、`astrbot_plugin_ocr`、`astrbot_plugin_video_bridge`）、`astrbot/persona/banned-phrases.md`、`scripts/`、`docs/`、根目录的 README 与示例配置，均为 **XiaoJing contributors** 原创，按本仓库 `LICENSE`（MIT）发布。
 
 如果你要转发、改编，保留本文件与各文件头部的出处声明即可。
 
-## 四、外部服务（运行时可选，代码与模型都不在本仓库）
+## 六、外部服务（运行时可选，代码与模型都不在本仓库）
 
 | 服务 | 用途 | 地址 | 说明 |
 | --- | --- | --- | --- |

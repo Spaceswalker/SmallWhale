@@ -25,6 +25,9 @@ import re
 import threading
 import time
 import uuid
+import logging
+
+_log = logging.getLogger("memories.store")
 
 try:  # PET3:semantic —— 本地 bge 向量检索（可选，装不上就回落纯 BM25）
     import vec as _vec_mod  # noqa: F401
@@ -74,8 +77,34 @@ def owner_of(row: dict) -> str:
     return who or LEGACY_OWNER
 
 
-def visible_to(row: dict, viewer: str) -> bool:
-    """对任何查看者都返回全部记忆（便于理解上下文）；身份与亲疏由上层提示词负责。"""
+def session_of(row: dict) -> str:
+    """行里的会话标签（s:<sess>）；老数据可能没有。"""
+    try:
+        for t in (row.get("tags") or []):
+            s = str(t or "")
+            if s.startswith("s:"):
+                return s[2:]
+    except Exception:
+        pass
+    return ""
+
+
+def visible_to(row: dict, viewer: str, session: str = "") -> bool:
+    """按归属隔离：viewer 空=管理端全量；public=共享；其余只看自己的。
+    给了 session 时，同一联系人的不同会话也隔开（没有会话标签的老数据不隔）。"""
+    v = str(viewer or "").strip()
+    if not v:
+        return True
+    ow = owner_of(row)
+    if ow == PUBLIC:
+        return True
+    if ow != v:
+        return False
+    sess = str(session or "").strip()
+    if sess:
+        rs = session_of(row)
+        if rs and rs != sess:
+            return False
     return True
 
 
@@ -192,6 +221,8 @@ class MemoryStore:
         self._rows: list[dict] = []
         self._appends = 0  # PET3:append —— 追加了几行没压实
         self._dirty_hits: set = set()  # touch 过但还没落盘的 id
+        self._degraded = False
+        self._degraded_reason = ""
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self.load()
 
@@ -199,23 +230,42 @@ class MemoryStore:
 
     def load(self) -> None:
         rows: list[dict] = []
+        bad: list[str] = []
+        read_err: Exception | None = None
         try:
             with open(self.path, encoding="utf-8") as f:
-                for line in f:
+                for lineno, line in enumerate(f, 1):
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         obj = json.loads(line)
                     except Exception:
+                        bad.append(str(lineno))
                         continue
                     if isinstance(obj, dict) and obj.get("id"):
                         rows.append(obj)
+                    else:
+                        bad.append(str(lineno))
         except FileNotFoundError:
-            pass
-        except Exception:
-            pass
+            rows = []
+        except Exception as exc:
+            read_err = exc
         with self._lock:
+            if read_err is not None:
+                self._degraded = True
+                self._degraded_reason = "read error: %s" % read_err
+                _log.warning("[memories-store] 读取失败，保留原视图并暂停覆盖写入: %s", read_err)
+                return
+            if bad:
+                self._degraded = True
+                self._degraded_reason = "bad json lines: %s" % ",".join(bad[:30])
+                if not self._rows:
+                    self._rows = rows
+                _log.warning("[memories-store] 有 %d 行无法解析（行号 %s），已暂停覆盖写入/整理，原文件保留", len(bad), ",".join(bad[:30]))
+                return
+            self._degraded = False
+            self._degraded_reason = ""
             self._rows = rows
             self._replay_hits_locked()
             self._migrate_locked()
@@ -277,11 +327,22 @@ class MemoryStore:
                 pass
 
     def _save_locked(self) -> None:
+        if self._degraded:
+            raise RuntimeError("memories store degraded: %s" % self._degraded_reason)
         tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            for row in self._rows:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        os.replace(tmp, self.path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                for row in self._rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            raise
         self._appends = 0
         self._dirty_hits.clear()
         # 全量重写后侧写日志就没意义了
@@ -294,8 +355,12 @@ class MemoryStore:
 
     def _append_locked(self, row: dict) -> None:
         """PET3:append —— 只追加一行，不再重写整个文件。"""
+        if self._degraded:
+            raise RuntimeError("memories store degraded: %s" % self._degraded_reason)
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         self._appends += 1
 
     def save(self) -> None:
@@ -307,6 +372,9 @@ class MemoryStore:
             if not self._dirty_hits:
                 return
             by_id = {str(r.get("id") or ""): r for r in self._rows}
+            if self._degraded:
+                _log.warning("[memories-store] 库处于降级状态，命中记录暂不写入: %s", self._degraded_reason)
+                return
             try:
                 with open(self.path + ".hits", "a", encoding="utf-8") as f:
                     for mid in sorted(self._dirty_hits):
@@ -324,8 +392,9 @@ class MemoryStore:
                             )
                             + "\n"
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("[memories-store] 命中记录写入失败（保留待保存标记）: %s", exc)
+                return
             self._dirty_hits.clear()
             try:
                 if os.path.getsize(self.path + ".hits") > 512 * 1024:
@@ -354,15 +423,24 @@ class MemoryStore:
         origin: str = "",
         body3p: str = "",
         pinned: bool = False,
-    ) -> dict:
+        event_at: float | None = None,
+    ) -> dict | None:
         now = time.time()
         title = (title or "").strip()[:120]
         body = (body or "").strip()
         owner = str(owner or "").strip()
+        _owner_eff = owner or LEGACY_OWNER
+        _new_sess = session_of({"tags": tags or []})
         with self._lock:
             if dedupe:
                 for row in self._rows:
                     if title and row.get("title") == title:
+                        if owner_of(row) != _owner_eff:
+                            continue
+                        _rs0 = session_of(row)
+                        if _new_sess and _rs0 and _rs0 != _new_sess:
+                            continue
+                        _old_row = dict(row)
                         row["body"] = body or row.get("body", "")
                         row["kind"] = kind or row.get("kind", "event")
                         row["people"] = people or row.get("people") or []
@@ -380,7 +458,15 @@ class MemoryStore:
                                 pass
                         if pinned:
                             row["pinned"] = True
-                        self._save_locked()
+                        if event_at:
+                            row["event_at"] = float(event_at)
+                        try:
+                            self._save_locked()
+                        except Exception as exc:
+                            row.clear()
+                            row.update(_old_row)
+                            _log.warning("[memories-store] 去重更新保存失败: %s", exc)
+                            return None
                         return dict(row)
             # PET3:unique-id —— 曾经有回填脚本按内容生成 id，撞出过三条共用 dig6aeb13ef 的行；
             # 这里兜一下，撞了就重抽，别再让两条不同的记忆同 id。
@@ -398,6 +484,7 @@ class MemoryStore:
                 "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
                 "cake": _clamp(cake),
                 "happened_at": float(happened_at or 0),  # 0 = 没填，按创建时间算
+                "event_at": float(event_at or 0),  # 0 = 不知道事发生在什么时候（别猜）
                 "quote": (quote or "").strip()[:300],
                 "owner": owner,
                 "emotion": str(emotion or "").strip()[:24],
@@ -415,17 +502,27 @@ class MemoryStore:
             self._rows.append(row)
             # PET3:append —— 新行只追加；每攒 600 行或文件超大时压实一次
             try:
-                if self._appends >= 600 or (
-                    os.path.getsize(self.path) > 64 * 1024 * 1024
-                ):
+                try:
+                    _big = os.path.getsize(self.path) > 64 * 1024 * 1024
+                except OSError:
+                    _big = False
+                if not self._degraded and (self._appends >= 600 or _big):
                     self._save_locked()
                 else:
                     self._append_locked(row)
-            except Exception:
+            except Exception as exc:
+                _log.warning("[memories-store] 追加失败: %s", exc)
                 try:
-                    self._save_locked()
+                    if self._rows and self._rows[-1] is row:
+                        self._rows.pop()
                 except Exception:
                     pass
+                try:
+                    if not self._degraded:
+                        self._save_locked()
+                except Exception:
+                    pass
+                return None
             return dict(row)
 
     def update(self, memory_id: str, **fields: object) -> dict | None:
@@ -449,13 +546,20 @@ class MemoryStore:
         with self._lock:
             for row in self._rows:
                 if row.get("id") == memory_id:
+                    old = dict(row)
                     for key, value in fields.items():
                         if key in allowed and value is not None:
                             if key == "cake":
                                 value = _clamp(int(value))
                             row[key] = value
                     row["updated_at"] = time.time()
-                    self._save_locked()
+                    try:
+                        self._save_locked()
+                    except Exception as exc:
+                        row.clear()
+                        row.update(old)
+                        _log.warning("[memories-store] 更新保存失败: %s", exc)
+                        return None
                     return dict(row)
         return None
 
@@ -465,6 +569,8 @@ class MemoryStore:
             for row in self._rows:
                 if row.get("id") == memory_id:
                     before = int(row.get("cake") or 0)
+                    old_hist = list(row.get("history") or [])
+                    old_updated = row.get("updated_at")
                     after = _clamp(before + int(delta))
                     row["cake"] = after
                     row["updated_at"] = time.time()
@@ -477,7 +583,17 @@ class MemoryStore:
                         }
                     )
                     row["history"] = history[-20:]
-                    self._save_locked()
+                    try:
+                        self._save_locked()
+                    except Exception as exc:
+                        row["cake"] = before
+                        row["history"] = old_hist
+                        if old_updated is None:
+                            row.pop("updated_at", None)
+                        else:
+                            row["updated_at"] = old_updated
+                        _log.warning("[memories-store] 蛋糕保存失败: %s", exc)
+                        return None
                     return dict(row)
         return None
 
@@ -488,8 +604,14 @@ class MemoryStore:
             if len(self._rows) <= keep:
                 return 0
             drop = len(self._rows) - keep
+            old_rows = list(self._rows)
             self._rows = self._rows[-keep:]
-            self._save_locked()
+            try:
+                self._save_locked()
+            except Exception as exc:
+                self._rows = old_rows
+                _log.warning("[memories-store] trim 保存失败: %s", exc)
+                return 0
             return drop
 
     def delete(self, memory_id: str, force: bool = True) -> bool:
@@ -503,11 +625,69 @@ class MemoryStore:
                         return False
                     continue
                 kept.append(row)
+            old_rows = list(self._rows)
             self._rows = kept
             changed = len(self._rows) != before
             if changed:
-                self._save_locked()
+                try:
+                    self._save_locked()
+                except Exception as exc:
+                    self._rows = old_rows
+                    _log.warning("[memories-store] 删除保存失败: %s", exc)
+                    return False
             return changed
+
+    def delete_many(self, memory_ids, force: bool = True, expected=None):
+        """批量删除：一次保存提交；任何保存失败都不改变内存。返回删掉的 id 列表，失败返回 None。
+        expected 可选 {id: 签名}：持锁后逐条核对当前版本/置顶/归属/命中/重要度，签名不符的行跳过不删。"""
+        ids = {str(i) for i in (memory_ids or []) if str(i or "")}
+        if not ids:
+            return []
+        with self._lock:
+            def _sg(row):
+                try:
+                    return (
+                        str(row.get("body") or ""),
+                        float(row.get("updated_at") or 0),
+                        bool(row.get("pinned")),
+                        int(row.get("cake") or 0),
+                        int(row.get("hits") or 0),
+                        str(row.get("owner") or ""),
+                        tuple(str(x) for x in (row.get("tags") or [])),
+                    )
+                except Exception:
+                    return None
+
+            _exp = {}
+            if isinstance(expected, dict):
+                for _k, _v in expected.items():
+                    _exp[str(_k)] = _v
+            old_rows = list(self._rows)
+            kept = []
+            removed = []
+            for row in self._rows:
+                _rid = str(row.get("id") or "")
+                if _rid in ids:
+                    if not force and int(row.get("cake") or 0) != 0:
+                        kept.append(row)
+                        continue
+                    if expected is not None and _sg(row) != _exp.get(_rid):
+                        kept.append(row)
+                        continue
+                    removed.append(_rid)
+                    continue
+                kept.append(row)
+            if not removed:
+                return []
+            self._rows = kept
+            try:
+                self._save_locked()
+            except Exception as exc:
+                self._rows = old_rows
+                _log.warning("[memories-store] 批量删除保存失败: %s", exc)
+                return None
+            return removed
+
 
     def all(self) -> list[dict]:
         with self._lock:
@@ -545,6 +725,7 @@ class MemoryStore:
         semantic: bool = True,
         semantic_min_sim: float = 0.55,
         semantic_top_k: int = 8,
+        session: str = "",
     ) -> list[tuple[float, dict]]:
         """PET3:bm25f —— 二元组覆盖率 + BM25F + 同义词扩展（全本地，0 token）
 
@@ -565,7 +746,7 @@ class MemoryStore:
         now = time.time()
         # df / 平均长度按「全部可见记忆」算，避免被检索过滤改变词频口径；
         # 真正参与打分的只有 _retrievable 的那些。
-        rows = [r for r in self.all() if visible_to(r, viewer)]
+        rows = [r for r in self.all() if visible_to(r, viewer, session)]
         if not rows:
             return []
 
@@ -601,7 +782,7 @@ class MemoryStore:
         # B) 稀有词门槛：只出现在 ≤max(5, 1% 库容) 条记忆里的二元组才算「真沾边」
         rare_df = max(5, int(N * 0.01))
         # PET3:nameterm —— people / title 里出现过的词，天然算「有信息量」。
-        # 不然「某个总被提起的名字」df 越高，反而被判成"太常见"→ 检索直接返回空。
+        # 不然这种越常提的名字 df 越高，反而被判成"太常见"→ 检索直接返回空。
         _name_terms: set[str] = set()
         for i, row in enumerate(rows):
             if not _retrievable(row):
@@ -848,6 +1029,17 @@ class MemoryStore:
                     r.get("id") == i and r.get("pinned") for r in self._rows
                 )
             }
+            _owners = {owner_of(keep)}
+            _ksess = session_of(keep)
+            for r in self._rows:
+                if r.get("id") == keep_id or r.get("id") in drop:
+                    _owners.add(owner_of(r))
+                    _rs1 = session_of(r)
+                    if _ksess and _rs1 and _rs1 != _ksess:
+                        return None
+            if len(_owners) > 1:
+                return None
+            old_keep = dict(keep)
             if title:
                 keep["title"] = title
             if body:
@@ -855,9 +1047,17 @@ class MemoryStore:
             if cake is not None:
                 keep["cake"] = _clamp(int(cake))
             keep["updated_at"] = time.time()
+            old_rows = list(self._rows)
             if drop:
                 self._rows = [r for r in self._rows if r.get("id") not in drop]
-            self._save_locked()
+            try:
+                self._save_locked()
+            except Exception as exc:
+                keep.clear()
+                keep.update(old_keep)
+                self._rows = old_rows
+                _log.warning("[memories-store] merge 保存失败: %s", exc)
+                return None
             return dict(keep)
 
     # ---------------- 时间 / 人物 ----------------
@@ -866,7 +1066,7 @@ class MemoryStore:
     def happened_at(row: dict) -> float:
         return float(row.get("happened_at") or row.get("created_at") or 0)
 
-    def anniversaries(self, window_days: int = 7, today: "date | None" = None, viewer: str | None = None) -> list[dict]:
+    def anniversaries(self, window_days: int = 7, today: "date | None" = None, viewer: str | None = None, session: str = "") -> list[dict]:
         """把「月-日」落在今天前后 window_days 天内的回忆挑出来，按临近排序。"""
         from datetime import date as _date
 
@@ -875,7 +1075,7 @@ class MemoryStore:
 
         out = []
         for row in self.all():
-            if not visible_to(row, viewer):
+            if not visible_to(row, viewer, session):
                 continue
             explicit = float(row.get("happened_at") or 0)
             ts = explicit or self.happened_at(row)
@@ -932,6 +1132,7 @@ class MemoryStore:
         limit: int = 3,
         viewer: str | None = None,
         cooldown_hours: float = 0.0,
+        session: str = "",
     ) -> list[dict]:
         """按人名找回记忆，甜的优先。"""
         wanted = {str(n).strip() for n in names if str(n).strip()}
@@ -939,7 +1140,7 @@ class MemoryStore:
             return []
         rows = []
         for row in self.all():
-            if not visible_to(row, viewer):
+            if not visible_to(row, viewer, session):
                 continue
             people = {str(p).strip() for p in (row.get("people") or [])}
             if people & wanted:
@@ -960,6 +1161,7 @@ class MemoryStore:
         cooldown_hours: float = 0.0,
         only_substantive: bool = False,
         fresh_seconds: float = 600.0,
+        session: str = "",
     ) -> list[dict]:
         """按 QQ 号找回这个人的回忆。
 
@@ -975,7 +1177,7 @@ class MemoryStore:
         rows = [
             r
             for r in self.all()
-            if visible_to(r, want) and qq in {str(x) for x in (r.get("people_qq") or [])}
+            if visible_to(r, want, session) and qq in {str(x) for x in (r.get("people_qq") or [])}
         ]
         if only_substantive:
             rows = [r for r in rows if _retrievable(r)]
@@ -1003,6 +1205,7 @@ class MemoryStore:
         exclude_ids: set[str] | None = None,
         min_abs_cake: int = 0,
         viewer: str | None = None,
+        session: str = "",
     ) -> dict | None:
         """按蛋糕分量加权随机挑一条，用于「忽然想起」。"""
         import random as _random
@@ -1013,7 +1216,7 @@ class MemoryStore:
             for r in self.all()
             if r.get("id") not in exclude
             and abs(int(r.get("cake") or 0)) >= min_abs_cake
-            and visible_to(r, viewer)
+            and visible_to(r, viewer, session)
         ]
         if not pool:
             return None
@@ -1037,21 +1240,32 @@ class MemoryStore:
         """PET3:wake —— 每天挑几条从没被想起过的回忆「想起一下」：
         把 last_hit_at 更新到现在，检索时它们的近期权重会更高，也顺带推迟蛋糕衰减。
         """
+        import random as _random
         count = max(0, int(count or 0))
         if count <= 0:
             return 0
-        pool = [
-            r
-            for r in self._rows
-            if not r.get("pinned") and int(r.get("hits") or 0) == 0
-        ]
-        if not pool:
-            return 0
-        _random.shuffle(pool)
         now = time.time()
         with self._lock:
-            for row in pool[:count]:
+            pool = [
+                r
+                for r in self._rows
+                if not r.get("pinned") and int(r.get("hits") or 0) == 0
+            ]
+            if not pool:
+                return 0
+            _random.shuffle(pool)
+            picked = pool[:count]
+            old = {str(r.get("id") or ""): (r.get("last_hit_at"), list(r.get("history") or [])) for r in picked}
+            for row in picked:
                 row["last_hit_at"] = now
                 row["history"] = list(row.get("history") or [])[-20:]
-            self._save_locked()
-        return min(count, len(pool))
+            try:
+                self._save_locked()
+            except Exception as exc:
+                for row in picked:
+                    o = old.get(str(row.get("id") or ""))
+                    if o:
+                        row["last_hit_at"], row["history"] = o
+                _log.warning("[memories-store] 唤醒保存失败: %s", exc)
+                return 0
+        return len(picked)
