@@ -9,14 +9,14 @@
 
     {
       "id": "a1b2c3d4e5f6",
-      "title": "第一次一起看烟花",
-      "body": "那天风很大，他把外套披在我身上",
+      "title": "示例项目验收",
+      "body": "示例项目已完成测试",
       "kind": "event",              # event / promise / preference / wound
       "people": ["示例人物"],
       "tags": ["重要"],
       "cake": 3,                    # 蛋糕值：正=甜，负=苦
       "hits": 2,
-      "history": [{"delta": 1, "reason": "他说记得那天", "at": 1792...}],
+      "history": [{"delta": 1, "reason": "确认测试通过", "at": 1792...}],
       "created_at": ..., "updated_at": ..., "last_hit_at": ...
     }
 """
@@ -46,7 +46,9 @@ MASTER_NAME = _os.environ.get("XJ_MASTER_NAME", "Master")
 # ==== 占位符结束 ====
 
 
+from datetime import date
 import json
+import random as _random
 import math
 import os
 import re
@@ -76,8 +78,7 @@ CAKE_MAX = 10
 # 归属：owner = 某个人的 QQ；"public" = 谁都能想起的公共记忆；"" = 老数据（按 legacy_owner 处理）
 PUBLIC = "public"
 LEGACY_OWNER = "MASTER_QQ"
-# 主用户：可以看到全部回忆（别人跟她聊过的内容，主用户问起可以复述）；
-# 反过来，主用户的记忆对其他任何人一律不可见。
+# 默认仅向本人展示私有记忆，共享内容须显式标记为 public。
 MASTER_QQ = LEGACY_OWNER
 
 FIDELITY_CLEAR = "clear"
@@ -103,9 +104,11 @@ def owner_of(row: dict) -> str:
 
 
 def visible_to(row: dict, viewer: str) -> bool:
-    """她对任何人都知道全部记忆（便于理解上下文），但只作上下文参考，不构成身份认定。"""
-    return True
-
+    """管理端省略 viewer 时可查看全量，聊天工具必须先确认身份。"""
+    if viewer is None:
+        return True
+    who = str(viewer or "").strip()
+    return bool(who) and owner_of(row) in (PUBLIC, who)
 
 
 def normalize(text: str) -> str:
@@ -172,17 +175,16 @@ _SYNONYMS = {
     "吃饭": ["吃饭", "吃东西", "用餐", "下馆子", "早饭", "午饭", "晚饭"],
     "吃": ["吃饭", "吃东西", "饿"],
     "饿": ["饿", "吃", "肚子"],
-    "生气": ["生气", "不高兴", "介意", "吃醋", "不开心"],
+    "生气": ["生气", "不高兴", "介意", "不开心"],
     "不高兴": ["不高兴", "生气", "介意", "不舒服", "委屈"],
-    "吃醋": ["吃醋", "介意", "不高兴", "酸"],
     "睡": ["睡", "睡觉", "困", "熬夜", "夜里"],
     "熬夜": ["熬夜", "睡", "几点睡", "太晚"],
     "工作": ["工作", "上班", "加班", "忙"],
     "加班": ["加班", "工作", "上班", "忙"],
     "妹妹": ["妹妹", "姐", "姐姐"],
     "姐姐": ["姐姐", "妹妹"],
-    "喜欢": ["喜欢", "爱", "心动", "想你"],
-    "想念": ["想你", "想念", "惦记"],
+    "喜欢": ["喜欢", "偏好", "爱好"],
+    "想念": ["想念", "惦记", "怀念"],
     "家": ["家", "家里", "回家", "屋子"],
     "考试": ["考试", "复习", "成绩", "考"],
     "身体": ["身体", "不舒服", "生病", "累"],
@@ -1017,7 +1019,6 @@ class MemoryStore:
         viewer: str | None = None,
     ) -> dict | None:
         """按蛋糕分量加权随机挑一条，用于「忽然想起」。"""
-        import random as _random
 
         exclude = exclude_ids or set()
         pool = [

@@ -164,7 +164,7 @@ def reply_hint(bot, text, session, now, offset):
         active = bot._chat_session = None
     sad = any(_SAD.match(p) and not re.search(r"不(?:再)?难过|不觉得|没那么|不怎么|不算|不累|吗[?？]?$", p) for p in parts)
     if sad:
-        hint = "先回应他亲口表达的感受，联系具体经历，不猜动机、不抢着给建议或吃醋。若他明确求助就给实际帮助。"
+        hint = "先回应他亲口表达的感受，联系具体经历，不猜动机、不抢着给建议或揣测动机。若他明确求助就给实际帮助。"
         if invite:
             hint += "他也想有人陪聊，顺着他的意愿说一点轻松的内容，不逼他解释。"
         return hint

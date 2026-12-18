@@ -114,9 +114,7 @@ def absolutize(text: str, ts: float) -> str:
 
     return _ming_hou_tian(s.replace(_MH, "明后天"))
 
-# PET3:eventat —— 三个时间要分开：created_at（他什么时候说的）/ event_at（这事什么时候发生的）。
-# 老问题：他说「吃的不是上海菜，吃的是俄罗斯菜」，系统只记 12-11 00:03 说过，
-# 她就把「说的时间」当成「事发生的时间」，说成「昨天的俄罗斯菜」。
+# created_at 是消息时间，event_at 是事件时间。缺少日期时不要用前者补全后者。
 _EV_DAY = dict(大前天=-3, 前天=-2, 昨晚=-1, 昨天=-1, 今天=0, 今晚=0,
                刚才=0, 刚刚=0, 明早=1, 明晚=1, 明天=1, 后天=2, 大后天=3)
 _EV_DATE = re.compile("|".join(sorted(_EV_DAY, key=len, reverse=True)) +

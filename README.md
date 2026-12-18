@@ -71,7 +71,7 @@ You install both yourself, under their own terms. This repository contains **no 
 - Long-term memory: daily diary (that day only, first person, covering the whole day), weekly reports, people cards, preferred forms of address
 - Ask "what did we do last night" and she can answer — the diary is injected into the system prompt, it is not left to retrieval luck
 - No fabrication: if it is not in the record she says she does not remember; she never pretends to have gone to school or taken exams
-- Mood: event-driven (praised, ignored, apologised to...), decaying over time, visible only in tone
+- Reply tone adapts to explicit feedback and decays over time.
 - Proactive messages: a short line when there is a reason, silence when there is not; cues ranked by importance, behind a probability gate and quiet hours
 - Tools: can look at the screen, read / move / rewrite files; writes need your approval and deletions are refused by default
 - Language filter: two layers that strip stock bot phrases before and after generation
@@ -142,7 +142,8 @@ Voice replies are not synthesised locally — they use the **Breeze Blue** TTS s
 ## Notes
 
 - This grew out of one person using it daily and fixing it on the fly: the parameters are tuned for a very specific personal setup, not general optima. Swap the model or the persona and you will have to re-tune.
-- **No persona text ships here**: kinship terms, intimacy levels and specific forms of address are not in the repository. Only neutral language filters and pronoun/scene fallbacks remain — mechanism, not a character.
+- Configure the assistant’s identity and relationship in your local AstrBot persona. The public defaults cover language filters, tone, memory, scheduling and tool use. The included V0.1.0 source directory also uses neutral examples.
+- Proactive messages use desktop activity categories only when the local proactive state explicitly sets `peek_enabled` to `true`. Explicit desktop queries through the optional bridge are separate.
 - Except the Live2D interface source vendored under `live2d/` (see [live2d/THIRD-PARTY.txt](live2d/THIRD-PARTY.txt)), third-party parts are provided as patches and notes only; fetch them yourself under their own licences.
 - **No binaries are hosted here**: no NapCat, no QQ client, no AstrBot source, no Live2D models.
 - Commit messages follow `<type>: <one line>`, see [docs/commit-style.md](docs/commit-style.md) and `scripts/commit.ps1`.

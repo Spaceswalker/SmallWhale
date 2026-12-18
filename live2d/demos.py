@@ -42,4 +42,4 @@ _bold=json.loads((Path(__file__).parent/'performances/12-bold-performance.json')
 _bold['group']='expressive'
 DEMOS['12-bold-performance']=_bold
 
-DEMOS['15-flirt-layered']=json.loads((Path(__file__).parent/'performances/15-flirt-layered.json').read_text(encoding='utf-8'))
+DEMOS['15-greeting-layered']=json.loads((Path(__file__).parent/'performances/15-greeting-layered.json').read_text(encoding='utf-8'))

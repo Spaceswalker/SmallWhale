@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""偷看一眼他在干什么（只读、只看当前窗口标题与进程名，不读历史/不看 cookie）。
+"""识别桌面活动类别（只读、依据窗口标题、进程名和键鼠空闲时长分类，不读历史/不看 cookie）。
 
 产出一份"人话级别"的快照，供上层决定要不要关心/催睡。
 """
@@ -129,13 +129,13 @@ def peek_hint(snap=None):
     s = snap if snap is not None else snapshot()
     kind, human, detail = classify(s)
     lines = {
-        "gaming": "他现在正开着游戏，屏幕上就是游戏的画面。",
-        "video": "他现在正看视频（屏幕上是视频站），估计在看视频。",
-        "browsing": "他现在在浏览器里刷网页。",
-        "work": "他现在在忙正事（工作/代码/文档），不是闲着。",
-        "social": "他现在在跟别人聊天。",
-        "idle": "他人在电脑前，但没在干什么。",
-        "away": "他好像离开电脑了，鼠标键盘很久没动。",
+        "gaming": "检测到游戏窗口。",
+        "video": "检测到视频相关窗口。",
+        "browsing": "检测到浏览器窗口。",
+        "work": "检测到工作相关窗口。",
+        "social": "检测到社交软件窗口。",
+        "idle": "暂无明确的活动类别。",
+        "away": "键鼠已空闲一段时间。",
     }
     return {"kind": kind, "human": human, "detail": detail, "line": lines.get(kind, "")}
 

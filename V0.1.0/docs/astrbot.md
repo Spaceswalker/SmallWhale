@@ -27,7 +27,7 @@ $env:XJ_MASTER_NAME = "主用户"   # 或你的昵称
 
 ## 人设（自己写）
 
-本仓库**不附带人设**（只带一份 `astrbot/persona/banned-phrases.md`：鱼八股禁句清单，纯语言约束）。原因很简单：人设是「你想要她成为谁」，这件事没有通用答案。
+本仓库**不附带人设**（只带一份 `astrbot/persona/banned-phrases.md`：常见套话禁句清单，纯语言约束）。原因很简单：人设是「你想要她成为谁」，这件事没有通用答案。
 
 想抄我们的说话风格，`docs/memory-and-persona.md` 末尾有「语言规范」一节（说话方式 + 禁用句式），
 直接贴到 AstrBot 的「人格」（`personas` 表的 `system_prompt`）里，再在它前面补一段你想要的身份与关系即可。

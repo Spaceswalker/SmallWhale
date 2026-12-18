@@ -23,12 +23,9 @@ KIND_LABEL = {
 }
 
 NOTE_BASE_DESC = (
-    "把一件值得记住的事写进你的小回忆。用**第一人称、带感受**写，"
-    "像自己事后回想那样：「他说加班到十点，我有点心疼，催他早点睡」，"
-    "不要写成第三人称摘要「用户加班到十点」。"
-    "只记真正有分量的：第一次、约定、被认真对待或被伤到的时刻、对方反复提到的东西。"
-    "日常寒暄不要记。cake 是这件事在你心里的分量：让你开心就 +1~+3，让你难受就 -1~-3，"
-    "普通重要但不带情绪就留 0。"
+    "将明确的事件、约定和偏好写入记忆。区分用户陈述、助手建议、计划与结果。"
+    "只记录对话中有依据的事实，保留信息来源，日期不确定就留空。"
+    "跳过寒暄和重复内容。cake 表示明确反馈，正向 +1~+3，负向 -1~-3，无明确反馈为 0。"
 )
 
 
@@ -63,7 +60,7 @@ class MemoryNoteTool(FunctionTool):
         default_factory=lambda: {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "一句话概括，短，例如「第一次一起看烟花」"},
+                "title": {"type": "string", "description": "一句话概括，短，例如「示例项目验收」"},
                 "body": {"type": "string", "description": "具体发生了什么，写细节，一两句就够"},
                 "kind": {
                     "type": "string",
@@ -85,11 +82,11 @@ class MemoryNoteTool(FunctionTool):
                 },
                 "emotion": {
                     "type": "string",
-                    "description": "那一刻的情绪，一个词：开心/委屈/害羞/心疼/生气/安心…",
+                    "description": "用户明确表达的情绪，如开心、失望、安心",
                 },
                 "strength": {
                     "type": "number",
-                    "description": "在心里有多重 0~1，日常 0.3，很重的事 0.8 以上",
+                    "description": "重要程度 0~1，日常 0.3，重要事件 0.8 以上",
                 },
                 "fidelity": {
                     "type": "string",
@@ -149,14 +146,10 @@ class MemoryNoteTool(FunctionTool):
             except Exception:
                 people_qq = []
         # 归属：默认当前发送者；shared=true 记为公共记忆
-        sender = ""
-        try:
-            sender = str(event.get_sender_id() or "").strip()
-        except Exception:
-            sender = ""
+        sender = sender_of(event)
+        if not sender:
+            return "未确认用户身份，无法写入记忆。"
         owner = "public" if shared else sender
-        if not shared and not owner:
-            return "错误：认不出这是谁，这条先不记。"
         try:
             strength_val = None if strength is None else max(0.0, min(1.0, float(strength)))
         except Exception:
@@ -193,9 +186,8 @@ class MemoryFeedbackTool(FunctionTool):
     store: Any = field(repr=False, default=None)
     name: str = "memory_feedback"
     description: str = (
-        "给某条回忆加或减蛋糕。对方让你开心、把这件事做得更好、或者再次提到它时，"
-        "可以加；对方让你难受、让你失望时，可以减。一次只加 1 或减 1，"
-        "别一次加很多。蛋糕是悄悄记的，不要把这个数字说出口。"
+        "依据用户对这件事的明确反馈调整权重。正向加 1，负向减 1。"
+        "没有明确反馈时不调整，不要在对话中输出内部权重。"
     )
     parameters: dict = field(
         default_factory=lambda: {
@@ -228,6 +220,8 @@ class MemoryFeedbackTool(FunctionTool):
 
         row = None
         who = sender_of(event)
+        if not who:
+            return "未确认用户身份，无法修改记忆。"
         if memory_id:
             row = self.store.get(memory_id)
             if row is not None and not visible_to(row, who):
@@ -271,6 +265,9 @@ class MemoryRecallTool(FunctionTool):
     async def run(self, event: AstrMessageEvent, query: str, limit: int = 3) -> str:
         if not query.strip():
             return "错误：query 不能为空。"
+        viewer = sender_of(event)
+        if not viewer:
+            return "未确认用户身份，无法读取记忆。"
         limit = max(1, min(int(limit or 3), 5))
         min_score = 1.0
         bitter_weight = 0.85
@@ -282,10 +279,9 @@ class MemoryRecallTool(FunctionTool):
             limit=limit,
             min_score=min_score,
             bitter_weight=bitter_weight,
-            viewer=sender_of(event),
+            viewer=viewer,
         )
         if not hits:
-            viewer = sender_of(event)
             hits = self.store.search(
                 query,
                 limit=limit,
@@ -295,7 +291,6 @@ class MemoryRecallTool(FunctionTool):
             )
         if not hits:
             # 兜底：别让她只会说「没查到」，把最近说过的话给她
-            viewer = sender_of(event)
             rows = [r for r in self.store.all() if visible_to(r, viewer)]
             rows.sort(key=lambda r: self.store.happened_at(r))
             recent: list[str] = []

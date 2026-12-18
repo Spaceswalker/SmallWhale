@@ -3,7 +3,7 @@
 | 目录/文件 | 说明 |
 | --- | --- |
 | `plugins/` | 四个插件：记忆（改动最大）、转发、OCR、视频桥 |
-| `persona/banned-phrases.md` | 鱼八股禁句清单（可拼进自己的人设） |
+| `persona/banned-phrases.md` | 常见套话禁句清单（可拼进自己的人设） |
 | `config.example.json` | AstrBot 关键配置样例 |
 
 ## 改成你自己的

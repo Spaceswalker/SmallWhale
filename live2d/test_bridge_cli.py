@@ -60,7 +60,7 @@ class CliTests(unittest.TestCase):
                          [BASE + '/api/execute', *[BASE + '/api/state'] * 3])
         payload = json.loads(requests[0].data)
         self.assertEqual(payload, {
-            'plan': json.loads((ROOT / 'performances/15-flirt-layered.json').read_text(encoding='utf-8')),
+            'plan': json.loads((ROOT / 'performances/15-greeting-layered.json').read_text(encoding='utf-8')),
             'backend': 'vts', 'requestId': 'inbox-7'})
 
     def test_output_saves_the_terminal_receipt(self):
@@ -154,7 +154,7 @@ class CliTests(unittest.TestCase):
                     play = Mock(return_value={'samples': [], 'status': 'completed'})
                     with patch.dict(sys.modules, {'vts_tracking': SimpleNamespace(play=play)}):
                         code, _, _, requests = self.invoke([
-                            'vts-stream', str(ROOT / 'performances/15-flirt-layered.json'),
+                            'vts-stream', str(ROOT / 'performances/15-greeting-layered.json'),
                             '--output', str(output), *args])
                     self.assertEqual(code, 0)
                     self.assertEqual(play.call_args.args[1], port)
@@ -165,7 +165,7 @@ class CliTests(unittest.TestCase):
         for status, expected in [('completed', 0), ('error', 1), ('interrupted', 1)]:
             with self.subTest(status=status):
                 code, out, _, requests = self.invoke(
-                    ['execute', str(ROOT / 'performances/15-flirt-layered.json'),
+                    ['execute', str(ROOT / 'performances/15-greeting-layered.json'),
                      '--backend', 'vts', '--wait', '--url', BASE],
                     [{'id': 'job', 'status': 'queued'},
                      {'jobs': [{'id': 'job', 'status': status}]}], clock=[0, 1])

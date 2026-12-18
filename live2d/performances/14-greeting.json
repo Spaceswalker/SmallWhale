@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "title": "侧目试探 → 靠近逗你 → 带笑回望",
-  "intent": "含蓄的暧昧挑逗：侧目观察你，微笑歪头，抚胸靠近，眨一只眼，再稍稍退回带笑看你。",
-  "summary": "侧目、轻笑与抚胸靠近；靠近时把作者前倾表情叠加到当前连续姿态，随后退回、回望并恢复。",
+  "title": "侧目 → 微笑 → 回望",
+  "intent": "转向观众，微笑、眨眼致意，再回到原位。",
+  "summary": "演示视线、头身联动、前倾和表情恢复。",
   "view": "portrait",
   "group": "expressive",
-  "icon": "♡",
-  "caption": "含蓄挑逗 · 侧目靠近 · 29 秒",
+  "icon": "◡",
+  "caption": "侧目 · 微笑致意 · 30 秒",
   "actions": [
     {
       "kind": "trajectory",
@@ -409,14 +409,6 @@
       "kind": "blink",
       "at": 25,
       "duration": 0.8
-    },
-    {
-      "kind": "expression",
-      "name": "前倾",
-      "at": 7,
-      "duration": 4,
-      "strength": 0.12,
-      "layer": "overlay"
     }
   ]
 }

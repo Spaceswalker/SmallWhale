@@ -56,7 +56,7 @@ if __name__=='__main__':
         if a.value!='15':p.error('当前已验收的 VTS 原生表演为 15；其他动作可先导出并验收，不能静默替换。')
         if a.port is not None:p.error('vts-perform 通过桥接服务执行；请用 --url 指定服务地址，VTS 端口由服务管理。')
         if a.backend=='web':p.error('vts-perform 固定使用 vts；网页播放请使用 execute --backend web。')
-        plan=json.loads((Path(__file__).parent/'performances/15-flirt-layered.json').read_text(encoding='utf-8'))
+        plan=json.loads((Path(__file__).parent/'performances/15-greeting-layered.json').read_text(encoding='utf-8'))
         payload={'plan':plan,'backend':'vts'}
         if a.request_id:payload['requestId']=a.request_id
         result=wait_execution(a.url,request(a.url,'/api/execute',payload))

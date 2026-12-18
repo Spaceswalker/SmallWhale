@@ -5,7 +5,7 @@ from compiler import compile_plan
 from model_profile import MODEL_ROOT,ROOT,read_json
 
 HOTKEY='cd32a096a3c441ddad1883ab455a7715'
-MOTION='Jingyu-Flirt-15.motion3.json'
+MOTION='Jingyu-Greeting-15.motion3.json'
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def prepare(destination):
     destination=Path(destination).resolve()
@@ -17,7 +17,7 @@ def prepare(destination):
     config=read_json(source/'大肥鱼.vtube.json')
     before=copy.deepcopy(config)
     h=copy.deepcopy(next(h for h in config['Hotkeys'] if h['Action']=='TriggerAnimation'))
-    h.update(HotkeyID=HOTKEY,Name='Jingyu Flirt Comparison',File=MOTION,Folder='',StopsOnLastFrame=False,FadeSecondsAmount=0.0,DeactivateAfterKeyUp=False,DeactivateAfterSeconds=False,IsGlobal=False)
+    h.update(HotkeyID=HOTKEY,Name='Jingyu Greeting Comparison',File=MOTION,Folder='',StopsOnLastFrame=False,FadeSecondsAmount=0.0,DeactivateAfterKeyUp=False,DeactivateAfterSeconds=False,IsGlobal=False)
     h['Triggers']={'Trigger1':'','Trigger2':'','Trigger3':'','ScreenButton':-1}
     config['Hotkeys'].append(h)
     shutil.copytree(source,destination)
@@ -34,6 +34,6 @@ if __name__=='__main__':
     folder=ROOT/'research'/'vts-comparison';folder.mkdir(exist_ok=True,parents=True)
     if a.destination:print(json.dumps(prepare(a.destination),ensure_ascii=True,indent=2))
     else:
-        plan=read_json(ROOT/'performances'/'15-flirt-layered.json')
+        plan=read_json(ROOT/'performances'/'15-greeting-layered.json')
         (folder/'compiled.json').write_text(json.dumps(compile_plan(plan),ensure_ascii=False),encoding='utf-8')
         print('Compiled canonical performance 15')

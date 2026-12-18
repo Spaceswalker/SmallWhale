@@ -206,7 +206,7 @@ THREAD_SHORT_MAX_AGE = 24 * 3600
 THREAD_CITY_WORDS = ("上海", "北京", "深圳", "杭州", "南京", "成都", "西安", "广州")
 def _thread_word_ok(body: str, w: str) -> bool:
     """城市词要真有出行/所在地语境；短事件词要有“明天/在/要/去/报名”等未完成线索，
-    避免“上海菜”“上海很好”“比赛和游戏设计是两类东西”这种误命中。"""
+    避免“地名加菜系后缀”“比赛和游戏设计是两类东西”这种误命中。"""
     if w in THREAD_WORDS_SHORT:
         try:
             _b = str(body or "")
@@ -1289,7 +1289,7 @@ def _plans(rows, max_age):
                 continue
             if re.search(r"[？?]|是不是|会不会|有没有|吗[呀啊]?$", part):
                 continue
-            # “看完比赛视频就去上海”里的视频不是行程，也不是比赛完成的证据。
+            # “看完比赛视频就去北京”里的视频不是行程，也不是比赛完成的证据。
             if _MEDIA.search(part):
                 linked = re.match(r"^(.*?)(?:看完|听完).{0,12}?(?:就|再|之后|以后)(.+)$", part)
                 if not linked:
@@ -1325,7 +1325,7 @@ def _plans(rows, max_age):
             stay = _STAY.search(part)
             if stay and "了" in stay.group(0) and not re.search(
                     r"要|打算|计划|准备|会|将|明天|后天|明早|明晚|下周|下个月|月底|还在|正在", part):
-                # “我在上海待了三天”是已经发生/正在持续的事实，不是有待跟进的新行程。
+                # “我在杭州待了三天”是已经发生/正在持续的事实，不是有待跟进的新行程。
                 continue
             ongoing = bool(stay or re.search(r"还在|正在|要待|要呆|预计待", part))
             if not words or (_PAST.search(part) and not ongoing):

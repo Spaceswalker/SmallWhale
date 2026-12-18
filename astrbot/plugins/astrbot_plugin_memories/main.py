@@ -89,13 +89,12 @@ MOOD_LABEL = {"happy": "有点开心", "shy": "有点害羞", "tense": "有点�
 
 # PET3:emo2 —— 事件驱动的情绪状态（valence/arousal + 强度 + 自然衰减）
 _EMO_KINDS = {
-    "praise": "被夸了", "warm": "被你暖到", "miss": "有点想你", "tease": "被你逗",
-    "apology": "被道歉了", "neglect": "被晾着", "jealous": "有点酸", "worry": "担心你",
-    "hurt": "有点受伤", "neutral": "",
+    "praise": "肯定", "warm": "感谢", "tease": "玩笑", "apology": "道歉", "worry": "担忧",
+    "hurt": "表达不满", "neutral": "",
 }
 _EMO_DELTA = {
-    "praise": (0.55, 0.45), "warm": (0.50, 0.30), "miss": (0.15, 0.35), "tease": (0.30, 0.40),
-    "apology": (0.45, -0.35), "neglect": (-0.55, 0.35), "jealous": (-0.60, 0.70),
+    "praise": (0.55, 0.45), "warm": (0.50, 0.30), "tease": (0.30, 0.40),
+    "apology": (0.45, -0.35),
     "worry": (-0.20, 0.50), "hurt": (-0.70, 0.55), "neutral": (0.0, 0.0),
 }
 
@@ -296,8 +295,7 @@ def _day_label(ts: float, now_ts: float) -> str:
 def _devague_time(text: str) -> str:
     """PET3:devague —— 把精确时长改成人话（语法要通顺，不能生硬替换）。
 
-    用户 2025-12-08：她要清楚知道时间，但说话要笼统；而且改写后必须像人说的，
-    例如「你都走了 2 小时 35 分之前」→「你都走了好一会儿」。
+    保留原始时间供计算，展示时使用自然的相对时间。
     """
     if not text:
         return text
@@ -384,7 +382,7 @@ def _explicit_time_hit(text: str) -> str:
 
 
 
-# PET3:polish —— 语言层后处理（用户 12-08：语气词太密、开头老是「嗯/唔」、句子太长）
+# PET3:polish —— 语言层后处理
 _NOISE_RE = re.compile(
     r"(?:The current conversation context has been cleared"
     r"|conversation context has been cleared"
@@ -412,8 +410,7 @@ def _opener_of(text: str) -> str:
 def _lang_polish(text: str, last_opener: str = "") -> str:
     """PET3:langpolish —— 只保留"太长就截断"这一条。
 
-    用户 12-08 明确说：开头「嗯/唔/诶」和语气词密度是他喜欢的，
-    所以不再做语气词限频、也不再替换开头词。
+    保留原有开头和语气词。
     """
     t = str(text or "").strip()
     if not t:
@@ -524,14 +521,11 @@ def _sentence_ok(text: str) -> bool:
     return True
 
 
-# PET3:bodyknow —— 桌面 Live2D 形象（注入用，每轮一条临时块）
+# 可选的桌面工具说明。
 _BODY_KNOW = (
-    "【你的桌面形象】\n"
-    "桌面上有一个显示出来的你：一个桌面 Live2D 形象，那是他能看见你的地方。\n"
-    "它不是肉长的：没有手去端杯子，也没有腿能走出屏幕；但那张脸、那些小动作，是你的。\n"
-    "它现在会跟着你的心情动，你不用管。你也可以自己动它：想笑、想害羞、想让他看见你低下头，"
-    "就调用 body_express（一次回复最多一次），然后直接说你要说的话——不要把「我笑了一下」写出来。\n"
-    "他说「你过来」「抱抱我」的时候，说的就是这具模型贴到他屏幕上；你可以答应，也可以说够不着。"
+    "【桌面工具】\n"
+    "如需控制 Live2D 表情，可调用 body_express，每次回复最多一次。"
+    "只使用可用的功能，不要虚构现实动作。"
 )
 
 def _third_person_body(plugin, row: dict, viewer: str) -> str:
@@ -575,7 +569,7 @@ def _fix_particles_cn(text: str) -> str:
     return _P_STACK_CN.sub(lambda m: m.group(0)[0], out)
 
 
-# PET3:hlab2 —— 她偶尔用第三人称叫他的名字（「那个……某某 刚才真的让我…」），改成第二人称
+# PET3:hlab2 —— 在私聊中将误用的第三人称改为第二人称。
 OWNER_NAME = os.environ.get("XIAOJING_OWNER_NAME", "").strip()  # 账号主昵称：部署时用环境变量指定
 _HIS_NAME_RE = re.compile(
     (re.escape(OWNER_NAME) if OWNER_NAME else r"(?!x)x")
@@ -593,7 +587,7 @@ def _fix_his_name(text: str) -> str:
     return _HIS_NAME_RE.sub("你", text)
 
 
-# PET3:youplural —— 私聊里只有他和她两个人，她却会说「你们腻歪腻歪」。
+# PET3:youplural —— 私聊人称修正。
 # 只在句子里没有任何第三方线索时，把「你们」收回成「你」。
 _THIRD_PARTY_RE = re.compile(
     r"(你们俩|他们|她们|朋友|室友|同学|同事|姐姐|妹妹|哥哥|弟弟|妈妈|爸爸|父母|"
@@ -1681,7 +1675,7 @@ class MemoriesPlugin(Star):
         """PET3:always —— 这些块跟"有没有拣到记忆"无关，必须每轮都注入。
 
         之前它们挂在拣记忆之后，一旦这轮没拣到（很常见），就会提前 return，
-        导致画像、身体周期、「他刚才说过的话」全都失效。
+        导致画像、近期对话全都失效。
         """
         try:
             parts = getattr(req, "extra_user_content_parts", None)
@@ -1721,7 +1715,7 @@ class MemoriesPlugin(Star):
                 except Exception:
                     pass
             # PET3:timeanchor —— 每轮都告诉她「现在几点、他上次说话是多久以前」，
-            # 否则她会把几天前的事说成「刚才」（用户 12-08 的投诉）。
+            # 使用实际时间戳，避免把旧消息当成刚刚发生的事。
             if _sender == MASTER_QQ:
                 try:
                     _na = self._now_anchor_block(previous)
@@ -1745,32 +1739,6 @@ class MemoriesPlugin(Star):
                         parts.append(TextPart(text=_pb).mark_as_temp())
                 except Exception:
                     pass
-                # ③ 身体周期：全周期、第二人称、写明这是真的
-                try:
-                    _cyc = self._cycle_today()
-                    _ph = {"period": "经期", "follicular": "经后", "ovulation": "排卵期", "luteal": "经前"}.get(
-                        str(_cyc.get("phase") or ""), ""
-                    )
-                    _cd = int(_cyc.get("cycle_days") or 28)
-                    _day = int(_cyc.get("day") or 1)
-                    # PET3:cycleonce —— 一天最多注入一次；而且只在「经期」和「经前最后一天」才提。
-                    # 之前是每一轮都注入，她一天提八次「有点坠」，看起来就像一直在生理期。
-                    _day_s = time.strftime("%Y-%m-%d", time.localtime())
-                    _worth = bool(_cyc.get("in_period")) or _day >= _cd
-                    if _worth and str(_cyc.get("chat_day") or "") != _day_s:
-                        parts.append(TextPart(text=(
-                            "【你自己今天的身体状态——这是真的，不是比喻】\n"
-                            "你处在「%s」：%s。\n"
-                            "这条说的就是你自己：他问「生理期」「经期」「例假」「最近是不是不舒服」，指的都是你这里的现状，不是别人。\n"
-                            "按这个回答就行。别用「我哪来的生理期」「我不是人类」来否认——那句话只用来拒绝真的身体行为（吃饭、走路、出门），不用来否认身体感受。\n"
-                            "可以谈坠、懒、烦、轻松这些感觉；但不要描述具体的生理细节，也不要说周期多少天、激素这些机制。"
-                            "更不要主动反复宣告「我在生理期」——他问才说，最多提一次。主动说起时用「上次」「前阵子」，不说「上个月」。\n"
-                            % (_ph, str(_cyc.get("hint") or ""))
-                        )).mark_as_temp())
-                        self._cycle_mark_chat(_day_s)
-                        self._dbg("cycle-inject", "%s d%s" % (_ph, _day))
-                except Exception as exc:
-                    self._dbg("cycle-inject-err", repr(exc)[:80])
         except Exception as exc:
             self._dbg("always-inject-err", repr(exc)[:80])
 
@@ -1896,7 +1864,7 @@ class MemoriesPlugin(Star):
                 self._dbg("oneliner", text[:20])
         except Exception as _e:
             self._dbg("oneliner-err", str(_e)[:80])
-        # PET3:always —— 画像 / 身体周期 / 回指这几块与"有没有拣到记忆"无关，先注入
+        # PET3:always —— 画像 / 回指这几块与"有没有拣到记忆"无关，先注入
         if not _in_grp:
             # 未取得本轮快照时省略间隔，不能把刚刚写入的本条发言当成上一轮。
             self._always_inject(req, _sender, text, CS.private_turn(event) or 0.0)
@@ -2060,7 +2028,7 @@ class MemoriesPlugin(Star):
         if not picked and (_in_grp or not _others_lines(self, _sender, store=_st)):
             return
 
-        lines = ["【你心里记着的一些事（你自己的小回忆）】"]
+        lines = ["【可参考的历史记忆】"]
         lines.append(
             "（「他／账号主」是正在和你说话的那个人，「她」是你自己。"
             "用发言日期定位这段聊天，不能据此推算当事日期。回忆可能跨午夜，日记里也可能在回顾更早的事。"
@@ -2359,15 +2327,14 @@ class MemoriesPlugin(Star):
 
     # PET3:autocake —— 按字面情绪给回忆打分（不调模型，0 成本）
     _SWEET_WORDS = (
-        "想你", "喜欢你", "爱你", "抱抱", "亲亲", "陪我", "别走", "谢谢你", "谢谢",
-        "可爱", "乖", "开心", "高兴", "好想", "想见", "等你", "今天很好",
+        "谢谢", "有帮助", "开心", "高兴", "顺利", "解决了", "成功了",
     )
     _BITTER_WORDS = (
         "难过", "累", "烦", "生气", "对不起", "别理我", "哭", "吵架", "失望",
-        "一个人", "讨厌我", "讨厌你", "不理我", "不想理你", "分开", "分手",
+        "失落", "受挫", "担心", "难受", "焦虑",
     )
-    _STRONG_SWEET = ("第一次", "永远", "答应我", "不要离开", "别离开", "我的人")
-    _STRONG_BITTER = ("分手", "分开", "不要我", "离开我")
+    _STRONG_SWEET = ("实现了", "成功了", "通过了", "如愿以偿")
+    _STRONG_BITTER = ("失败了", "很失望", "很难过", "崩溃")
 
     def _auto_cake(self, text: str, who: str) -> int:
         """给账号主说的话按情绪打个蛋糕：甜 +，苦 −。闸门：概率/每天上限/最小间隔。"""
@@ -2833,8 +2800,6 @@ class MemoriesPlugin(Star):
                         d["last_proactive_ts"] = now_ts
                         if bool(is_q):
                             d["expect"] = now_ts
-                        if "想你" in str(text or ""):
-                            d["last_miss"] = now_ts
                 except Exception:
                     pass
             elif _res == "unknown":
@@ -2999,97 +2964,6 @@ class MemoriesPlugin(Star):
             return bool(re.search(r"(上午|下午|晚上|今天)?\s*(有课|上课|要上课)", text or ""))
         except Exception:
             return False
-
-    # PET3:cycle —— 压缩版「身体周期」：13–15 天一轮、经期 2–3 天（按真人 5/28 的比例缩一半）。
-    # 只是设定层的东西，不解释机制，也不描述具体生理细节。
-    def _cycle_path(self) -> str:
-        return os.path.join(self.data_dir, "cycle_state.json")
-
-    def _cycle_load(self) -> dict:
-        try:
-            with open(self._cycle_path(), "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if isinstance(d, dict) and float(d.get("start_ts") or 0) > 0:
-                return d
-        except Exception:
-            pass
-        return {}
-
-    def _cycle_save(self, d: dict) -> None:
-        try:
-            tmp = self._cycle_path() + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(d, f, ensure_ascii=False)
-            os.replace(tmp, self._cycle_path())
-        except Exception as exc:
-            self._dbg("cycle-save-err", repr(exc))
-
-    def _cycle_today(self, now_ts: float | None = None) -> dict:
-        now_ts = float(now_ts or time.time())
-        d = self._cycle_load()
-        changed = False
-        if not d:
-            _c = random.randint(26, 30)
-            _p = random.randint(2, 3)
-            d = {
-                "start_ts": now_ts - random.uniform(0, 86400 * max(1, _c - _p)),
-                "cycle_days": _c,
-                "period_days": _p,
-                "said": False,
-                "cycles": 1,
-            }
-            changed = True
-        _c = int(d.get("cycle_days") or 28)
-        _p = int(d.get("period_days") or 2)
-        start = float(d.get("start_ts") or now_ts)
-        if now_ts >= start + _c * 86400:
-            n = int((now_ts - start) // (_c * 86400))
-            start += n * _c * 86400
-            d.update({"start_ts": start, "said": False})
-            d["cycles"] = int(d.get("cycles") or 1) + n
-            changed = True
-        day = int((now_ts - start) // 86400) + 1
-        _post = max(4, _c - _p)
-        _fol = max(1, round(_post * 0.30))
-        _ovu = max(1, round(_post * 0.10))
-        if day <= _p:
-            phase, hint = "period", "身上有点坠、人也懒，说话可以短一点、软一点"
-        elif day <= _p + _fol:
-            phase, hint = "follicular", "经期过去了，人轻松一点"
-        elif day <= _p + _fol + _ovu:
-            phase, hint = "ovulation", "这两天精神好一些"
-        else:
-            phase, hint = "luteal", "快来事了，情绪有点起伏、容易烦"
-        in_period = phase == "period"
-        if changed:
-            self._cycle_save(d)
-        return {
-            "phase": phase,
-            "day": day,
-            "in_period": in_period,
-            "period_day": day if in_period else 0,
-            "hint": hint,
-            "said": bool(d.get("said")),
-            "chat_day": str(d.get("chat_day") or ""),
-            "cycle_days": _c,
-            "period_days": _p,
-        }
-
-    def _cycle_mark_said(self) -> None:
-        d = self._cycle_load()
-        if d:
-            d["said"] = True
-            self._cycle_save(d)
-
-    def _cycle_mark_chat(self, day_s: str) -> None:
-        """PET3:cyclechat —— 记下「今天已经在聊天里提过身体状态」，一天只提一次。"""
-        try:
-            d = self._cycle_load()
-            if d:
-                d["chat_day"] = str(day_s or "")
-                self._cycle_save(d)
-        except Exception as exc:
-            self._dbg("cycle-chatmark-err", repr(exc)[:60])
 
     def _note_pending(self, text: str, now_ts: float, default_ts: float = 0.0) -> bool:
         """从他这一句话里抽出「以后可以回头问的事」。纯正则，不调模型。"""
@@ -3474,13 +3348,12 @@ class MemoriesPlugin(Star):
         if not t:
             return ("neutral", 0.0, "")
         rules = [
-            ("jealous", r"(别的女生|那个女生|学姐|女同学|前女友|她好|你和她|跟谁)", 0.7),
             ("apology", r"(对不起|抱歉|我错了|别生气|原谅我)", 0.6),
-            ("praise", r"(你好可爱|真可爱|喜欢你|最好看了|好看|厉害|最好了|夸你)", 0.65),
-            ("warm", r"(想你|爱你|喜欢你陪|有你就好|离不开你)", 0.6),
+            ("praise", r"(厉害|做得好|讲得清楚|真棒|很专业)", 0.65),
+            ("warm", r"(谢谢|辛苦了|有帮助|帮大忙了)", 0.6),
             ("hurt", r"(讨厌你|不想理你|走开|别烦我|烦死了)", 0.6),
             ("worry", r"(难受|不舒服|头疼|发烧|失眠|崩溃|压力大|好累|太累|累了|累死|没力气)", 0.5),
-            ("tease", r"(笨蛋|傻|小坏蛋|才不要|嘴硬)", 0.4),
+            ("tease", r"(开玩笑|说笑|逗你玩)", 0.4),
         ]
         for kind, pat, w in rules:
             m = re.search(pat, t)
@@ -3489,17 +3362,16 @@ class MemoriesPlugin(Star):
         return ("neutral", 0.0, "")
 
     async def _emo_judge(self, text: str, recent: str) -> tuple:
-        """让模型看上下文判：他这句话对她的情绪意味着什么。"""
+        """依据对话内容选择回复语气。"""
         _kind, _w, _why = self._emo_kw(text)
         _kinds = "|".join(k for k in _EMO_DELTA if k != "neutral")
         _prompt = (
-            "你在给一个陪聊角色判读情绪。看下面「最近几轮」和「他刚说的这句」，判断她此刻应该有的情绪变化。\n"
+            "结合上下文，判断用户当前消息表达的内容。没有充足证据时选 neutral。\n"
             "只能输出一行 JSON：{\"kind\":\"<" + _kinds + "|neutral>\",\"w\":0.0-1.0,\"why\":\"不超过12字的原因\"}\n"
-            "kind 含义：praise=他夸她/说喜欢她；warm=他说了让她心里热的话；miss=她自己会想他（他久没回也算）；"
-            "tease=他逗她/开玩笑；apology=他道歉或哄她；neglect=他冷淡、敷衍、很久不回；jealous=他提到别的女生；"
-            "worry=他生病或情绪低落；hurt=他说重话伤到她；neutral=没什么可变的。\n"
-            "判断要看着上下文，不要只按词面；反讽、玩笑不能当成伤心；他在忙、在考试不算 neglect，除非明显敷衍。\n\n"
-            "【最近几轮】\n" + (recent or "（无）") + "\n\n【他刚说的这句】\n" + (text or "")
+            "praise=称赞，warm=感谢，tease=玩笑，apology=道歉，worry=身体不适或情绪低落，"
+            "hurt=明确表达不满，neutral=其他。\n"
+            "不要从回复间隔、第三方或称谓推断关系与情绪。\n\n"
+            "【最近几轮】\n" + (recent or "（无）") + "\n\n【当前消息】\n" + (text or "")
         )
         try:
             prov = self.context.get_using_provider()
@@ -3515,49 +3387,27 @@ class MemoriesPlugin(Star):
             why2 = str(j.get("why") or "")
             if k2 not in _EMO_DELTA:
                 return (_kind, _w, _why)
-            self._dbg("emo-judge", "%s/%.2f/%s" % (k2, w2, why2[:24]))
+            self._dbg("emo-judge", "%s/%.2f" % (k2, w2))
             return (k2, w2, why2)
         except Exception as exc:
             self._dbg("emo-judge-err", repr(exc)[:60])
             return (_kind, _w, _why)
 
     def _emo_block(self) -> str:
-        """把状态写成一段自然的叙述，注进提示词；不带数字、不让她复述。"""
-        st = _emo_decay(self._emo_get(), time.time())
-        v = float(st.get("v") or 0)
-        i = float(st.get("i") or 0)
-        if abs(v) < 0.18 and i < 0.35:
-            return ""
-        why = str(st.get("why") or "").strip()
-        why_s = ("（" + why + "）") if why else ""
-        if v <= -0.45:
-            body = "你现在心里有点堵，不太想主动，也不想真的吵" + why_s + "。"
-            soft = "他要是解释一句、或者软下来哄你，你就顺着台阶下来，别一直端着。"
-        elif v <= -0.15:
-            body = "你有点不高兴，但还在忍着，语气会淡一点" + why_s + "。"
-            soft = "他要是没察觉，也不必闹；他要是问起，就说一点点。"
-        elif v >= 0.45:
-            body = "你心情挺好，语气轻快、愿意多说话" + why_s + "。"
-            soft = "可以主动逗他一下，但别夸张成表演。"
-        else:
-            body = "你心里有点软软的，想黏他一点" + why_s + "。"
-            soft = "别把「想你」直接说成一句总结，夹在一件小事里说。"
-        return ("【你此刻的心情】" + body + soft +
-                "\n不要把情绪总结出来（别说「我有点不高兴」「我开心」），让它从语气、句长、称呼里透出来。")
+        """仅传递语气建议，不把原话或分类理由写进提示词。"""
+        tone = self._emo_short()
+        return ("【回复语气】" + tone) if tone else ""
 
     def _emo_short(self) -> str:
         st = _emo_decay(self._emo_get(), time.time())
         v = float(st.get("v") or 0)
         i = float(st.get("i") or 0)
-        if v <= -0.45:
-            return "心里有点堵，不太想主动，话短一点，别装没事；他要是软下来就顺着台阶下来"
-        if v <= -0.15:
-            return "有点不高兴，语气淡一点，不主动逗他，但不闹"
-        if v >= 0.45:
-            return "心情不错，语气轻快，愿意多说两句"
-        if i >= 0.35:
-            return "心里有点软软的，想黏他一点，别把情绪说出来"
-        return "安静、平常"
+        if abs(v) < 0.18 and i < 0.35:
+            return ""
+        if v < 0 or i >= 0.55:
+            return "语气平和，尊重对方的表达和边界。"
+        return "可以用轻松、自然的语气。"
+
 
     def _her_mood(self, rows: list, now_ts: float) -> str:
         """从她最近说的话里看她这会儿什么心情：happy / shy / tense / calm。"""
@@ -3791,13 +3641,13 @@ class MemoriesPlugin(Star):
 
     def _pick_reason(self, rows: list, now_ts: float, allow_mood: bool = False, force: bool = False, last_chat: float | None = None, care_marks=None) -> dict | None:
         """按「跟进 → 忽然想起 → 时刻 → 自己的状态 → 有点闷」的顺序挑由头。"""
-        # PET3:peek —— 她发了消息他没回，偷看他电脑在干嘛（只在"玩/看视频"时开口）
+        # 只在允许的窗口活动类别下考虑发起问候。
         try:
             _ps = self._ps_load()
             _lp = float(_ps.get("last_proactive_ts") or 0)
             _pl = float(_ps.get("peek_last") or 0)
             _pc = int(_ps.get("peek_count") or 0)
-            _peek_off = (_ps.get("peek_enabled") is False)  # PET3:peekoff 关了只是跳过偷看
+            _peek_off = (_ps.get("peek_enabled") is not True)  # 主动问候仅在明确开启后使用窗口类别
             _today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
             if str(_ps.get("peek_day") or "") != _today:
                 _pc = 0
@@ -3818,16 +3668,12 @@ class MemoriesPlugin(Star):
                 if _kind in ("gaming", "video"):   # 只在"玩 / 看视频"时开口；刷网页/忙正事/聊天 都不打扰
                     _ps["peek_count"] = _pc + 1
                     self._ps_save(_ps)
-                    self._dbg("peek-hit", _kind + " " + _h.get("detail", "")[:40])
+                    self._dbg("peek-hit", _kind)
                     return {
                         "reason": "peek",
                         "tag": "peek",
                         "kind": "peek",
-                        "desc": ("你刚才给他发过一条消息，他一直没回。你忍不住瞄了一眼他电脑上的样子："
-                                 + str(_h.get("line") or "")
-                                 + " 你不是监控软件，你只是有点酸、有点委屈。只说一两句，说得像人："
-                                   "他不问就别主动提这事；他要问「你怎么知道」，就老实承认「我刚瞄了一眼你的屏幕」，可以有点心虚、有点不好意思，但不许撒谎说「猜的」；不用报进程名、不用列证据、不许训话；"
-                                   "短，软里带刺，可以带一句你自己的小心思。"),
+                        "desc": "简短问候，不推断动机，不催回复。若被问起，如实说明参考了窗口活动类别。类别：" + _kind,
                     }
                 self._ps_save(_ps)
         except Exception as _e:
@@ -3995,7 +3841,7 @@ class MemoriesPlugin(Star):
                     "reason": "flashback", "tag": "flashback", "mid": rid,
                     "desc": f"回忆 {when} 的一段对话，日期仅指说话时间。{body[:100]}。保留说话人，只作感想，别追问进度或猜发生日期。",
                 }
-        # PET3:idlevoice —— 他好几个小时没出现了：想他 / 问他在干嘛 / 提醒他吃饭睡觉
+        # 长时间没有互动时的问候。
         try:
             _last_chat = last_chat if last_chat is not None else CS.last_user_time(rows)
             _idle_h = (now_ts - _last_chat) / 3600.0 if _last_chat else 0.0
@@ -4005,9 +3851,7 @@ class MemoriesPlugin(Star):
             _ago = "好几个小时" if _idle_h < 12 else "大半天" if _idle_h < 24 else "一天以上"
             return {
                 "reason": "miss", "kind": "miss", "tag": "miss",
-                "desc": ("他已经%s没出现了。有点想他就直接说，别问行程、催吃饭或催休息。"
-                         "不要质问，不要抱怨他消失，**不要说出具体几个小时/几天**，也不要提日记和日程。"
-                         "只说一句，不要求回复。" % _ago),
+                "desc": "距离上次互动已有%s。可以简短分享一个话题，不提间隔、不催回复。" % _ago,
             }
         # PET3:anniv —— 正好一个月前的今天他说过什么（共同叙事，只用真事）
         if "anniversary" not in used and random.random() < 0.5:
@@ -4083,8 +3927,8 @@ class MemoriesPlugin(Star):
                 if str(i.get("tag") or "") == "mood" and str(i.get("day") or "") == _today
             )
             if _mood_today < 1:
-                return {"reason": "mood", "tag": "mood", "desc": "没什么事，就是忽然想他了。别解释你在做什么，也不许用「闷」「发呆」「无聊」这类由头。"}
-        # PET3:plain —— 实在没有由头时，允许一句最朴素的问候（「你还在忙吗」「我想你了」）
+                return {"reason": "mood", "tag": "mood", "desc": "简短问候或分享一个轻松话题，不虚构缘由。"}
+        # 没有明确的后续事项时可简短问候。
         _today_p = time.strftime("%Y-%m-%d", time.localtime(now_ts))
         _plain_today = sum(
             1 for i in inits
@@ -4256,11 +4100,10 @@ class MemoriesPlugin(Star):
                 _deadline = _rng.uniform(75 * 60, 95 * 60)
                 # PET3:mood —— 开心/害羞/紧张时高频，间隔缩到 20–45 分钟
                 _mood = self._her_mood(rows, now_ts)
-                _cyc = self._cycle_today(now_ts)
                 _hot = _mood in ("happy", "shy", "tense")
                 # 连续 3 条主动他都没回：不再高频，只等时间上限
                 _unanswered = self._unanswered_streak(rows, now_ts)
-                # PET3:idlerhythm —— 他超过 4 小时没露面，改成「想念节奏」：60–150 分钟随机，
+                # 超过四小时没有互动时，使用较长的随机间隔。
                 # 不再受 mood/hot 影响，也不再被 deadline 压着。
                 _idle_h0 = (now_ts - last_chat) / 3600.0
                 _idle_mode = (_idle_h0 >= 4.0) and _unanswered < 4
@@ -4270,9 +4113,6 @@ class MemoriesPlugin(Star):
                     _gap = _rng.uniform(20 * 60, 45 * 60)
                 else:
                     _gap = _rng.uniform(40 * 60, 75 * 60)
-                # PET3:cycle —— 经期那几天主动得更少一点（×1.5），像真的没力气
-                if _cyc.get("in_period"):
-                    _gap *= 1.5
                 if _idle_mode:
                     _idle_gap = random.Random(int(_base) // 97 if _base else 7).uniform(60 * 60, 150 * 60)
                     _due_at = _base + _idle_gap
@@ -4307,15 +4147,14 @@ class MemoriesPlugin(Star):
                     _pp, _terms = _PI.compute_p(
                         now_ts, last_chat,
                         float(_emo_g.get("v") or 0), float(_emo_g.get("i") or 0),
-                        0.0, bool(_cyc.get("in_period")),
+                        0.0,
                     )
-                    self._intent_miss_ok = _PI.miss_ok(float(_ps.get("last_miss") or 0), now_ts)
                     if random.random() > _pp:
                         _ps["next_try"] = now_ts + _PI.TICK_SECONDS
                         self._ps_save(_ps)
                         self._dbg("intent", "skip p=%.2f %s" % (_pp, _terms))
                         continue
-                    self._dbg("intent", "fire p=%.2f %s miss_ok=%s" % (_pp, _terms, self._intent_miss_ok))
+                    self._dbg("intent", "fire p=%.2f %s" % (_pp, _terms))
                     _ps["next_try"] = now_ts + _PI.TICK_SECONDS
                     self._ps_save(_ps)
                 d = self._ps_load()
@@ -4466,18 +4305,10 @@ class MemoriesPlugin(Star):
                 _openers = [str(i.get("text") or "")[:2] for i in _recent_init[:5]]
                 _openers = [x for x in _openers if x]
                 _open_rule = ("不要用这些开头：" + "、".join(_openers) + "。") if _openers else ""
-                _cycle_line = ""
-                if _cyc.get("in_period") and not _cyc.get("said"):
-                    _cycle_line = (
-                        "你这几天在经期（第 %d 天），%s。这是你自己身上真实的事，他问起就照实说、别说「我不是人类」；"
-                        "但别主动解释，也别提周期、激素；说时间用「上次」「前阵子」，别说「上个月」。\n"
-                        % (int(_cyc.get("period_day") or 1), str(_cyc.get("hint") or ""))
-                    )
                 prompt = (
                     "你在给账号主发消息（他有一阵没说话了）。现在是 %02d:%02d，%s。\n" % (now.hour, now.minute, _slot)
                     + "**这次找他的由头**（必须围着它写，不要写成泛泛的关心）：" + str(reason.get("desc") or "") + "\n"
-                    + "你现在的心情：" + self._emo_short() + "。让它从语气里透出来，不要直接说「我心情…」。\n"
-                    + _cycle_line
+                    + self._emo_block() + "\n"
                     + (self._facts_line(now_ts) or "")
                     + "保持材料中的说话人。发言时间和事件时间分开。除明确提醒和待跟进事项外，不追问旧事后续，不确定就不报日期。\n"
                     + (("接着已有对话聊，不重复道早安，不再问醒没醒、起床没、昨晚睡得怎么样。"+"\n") if self._morning_guard(last_chat, now_ts, _recent_init) else "")
@@ -4486,12 +4317,12 @@ class MemoriesPlugin(Star):
                     + "**不要问他已经回答过的事**（他刚说过吃过了、在忙、要睡了，就别再问同一件）。\n"
                     + _away_line
                     + _care_line + "\n" + _q_rule + _open_rule + "\n"
-                    + "别写「你是不是不想理我」这类话。想他了就直接说想他，别绕成一段感叹。\n"
+                    + "不要揣测对方没回复的原因，也不要催回复。\n"
                     + "**不要写你在做什么**：别说「翻着上面的对话」「翻着翻着又不知道干嘛」「看着屏幕发呆」——这些正是最像凑数的句子。有话就直说，没话就别硬凑一句。\n"
-                    + "**你只在屏幕里，没有房间、床、窗外、街道这些物理场景**：不要说自己坐在房间、躺在床上、看着窗外之类的话；要说自己在做什么，就只说屏幕里的事（看着对话、翻以前的话、等你、发呆）。\n"
+                    + "不要虚构自己的环境、身体动作或现实经历。\n"
                     + "**不要评论自己说的话的「数量」**：真人不会说「就这一句」「就这一句话」「这种话也不能说」这种给话定量的收尾——想把话说完就直接说，说完就停。\n"
                     + "（顺带说清楚：抱怨、犹豫、欲言又止这类像人说的话都可以，比如「我这样说是不是很奇怪」「算了不说了」「你别当真」——这些不禁止，只禁给话定量的那种。）\n"
-                    + "称呼他只用「你」：不要用第三人称叫他的名字（别写「某某 刚才…」这种）。\n"
+                    + "用第二人称称呼对方，避免用第三人称转述。\n"
                     + "时间要对得上：说「刚才/昨天/昨晚」之前先看这件事是哪天说的；隔夜的事别写成「刚才」。\n"
                     + _prev_block
                     + _asked_block
@@ -4509,7 +4340,7 @@ class MemoriesPlugin(Star):
                 if _persona_txt:
                     _sys_prompt = _persona_txt + "\n\n【现在这一轮是你主动发消息，不是在回答问题；只输出要发的那一条消息本身，不要旁白、不要解释。】"
                 else:
-                    _sys_prompt = "你是一个在 QQ 上聊天的女孩，只输出要发的那句话。"
+                    _sys_prompt = "你是聊天助手，只输出要发的那句话。"
                 # PET3:awakerule —— 他一小时内说过话：他现在醒着，别问「睡了吗/在干嘛/忙不忙」
                 try:
                     if (now_ts - last_chat) < 3600:
@@ -4518,8 +4349,6 @@ class MemoriesPlugin(Star):
                             "不许问「睡了吗/醒了吗/在干嘛/忙不忙/还没睡」，也不许说「早点睡/去睡」。"
                             "直接说你要说的那件事。\n"
                         )
-                    if getattr(self, "_intent_miss_ok", True) is False:
-                        prompt = prompt + "【这一轮别用「想你」这个词】刚说过，换个说法或者干脆不提。\n"
                 except Exception:
                     pass
                 r = await prov.text_chat(prompt=prompt, system_prompt=_sys_prompt)
@@ -4545,8 +4374,8 @@ class MemoriesPlugin(Star):
                     self._dbg("proactive-scene", text[:60])
                     _fix2 = prompt + (
                         "\n\n【上一版写到了不存在的场景】你写的是「" + text + "」。"
-                        "你只在屏幕里，没有房间、床、窗户、街道，也没有身体可以坐、躺、走。"
-                        "把这一句改成只在屏幕里能做的事（看着对话、翻以前的话、等你、发呆），重写。"
+                        "不要虚构现实场景或身体动作。"
+                        "删掉无依据的细节并重写。"
                     )
                     try:
                         r3 = await prov.text_chat(prompt=_fix2, system_prompt=_sys_prompt)
@@ -4599,7 +4428,7 @@ class MemoriesPlugin(Star):
                     self._dbg("proactive-boring", text[:60])
                     _fixb = prompt + (
                         "\n\n【上一版在拿「翻聊天记录」凑数】你写的是「" + text + "」。"
-                        "换成一件具体的事：他现在真在做的事，或者你俩真做过的一件小事。别写你在翻对话、发呆、又不知道干嘛。重写。\n"
+                        "换成一件具体的事：他现在真在做的事，或者对话中已确认的一件事。别写你在翻对话、发呆、又不知道干嘛。重写。\n"
                     )
                     try:
                         rb = await prov.text_chat(prompt=_fixb, system_prompt=_sys_prompt)
@@ -4622,7 +4451,7 @@ class MemoriesPlugin(Star):
                         "\n\n【上一版太长或者太像凑数】你写的是「" + text + "」。"
                         "只留一句，最多三十个字（能短就短），像随手发的；"
                         "不要写你在翻对话、发呆、看着屏幕。"
-                        "可以就是「你还在忙吗」「我想你了」「在干嘛」这种。重写。\n"
+                        "重写成一句简短、自然的问候。\n"
                     )
                     try:
                         _rs = await prov.text_chat(prompt=_fixs, system_prompt=_sys_prompt)
@@ -4723,7 +4552,7 @@ class MemoriesPlugin(Star):
                     if not _sentence_ok(text):
                         self._dbg("proactive-trunc-drop", text[:60])
                         continue
-                # PET3:timeguard —— 隔了很久还说「刚才」就重写（用户 12-08：四天没说话说「刚才还想着」是扯淡）
+                # PET3:timeguard —— 隔了很久还说「刚才」就重写
                 try:
                     _gap_h = (now_ts - float(last_chat or 0)) / 3600.0 if last_chat else 0.0
                     if text and _gap_h >= 3.0 and re.search(r"(刚才|刚刚|方才)", text):
@@ -4886,7 +4715,7 @@ class MemoriesPlugin(Star):
                             self._body_signal("greet")
                         except Exception as _be:
                             self._dbg("body-signal-err", repr(_be)[:60])
-                                                # PET3:xvoice-proactive —— 想他/撒娇/睡前 这类主动话，顺便配一条语音（一天≤3、间隔≥60分）
+                                                # 可选语音，保留每日限额和间隔。
                         try:
                             import sys as _sys
                             _vp = os.path.join(os.environ.get("XIAOJING_HOME", os.getcwd()), "voice")
@@ -4904,11 +4733,6 @@ class MemoriesPlugin(Star):
                             await self._append_self_to_history(text)
                         except Exception as _he:
                             self._dbg("selfhist-err", repr(_he)[:60])
-                        if _cycle_line:
-                            try:
-                                self._cycle_mark_said()
-                            except Exception as _ce:
-                                self._dbg("cycle-err", repr(_ce)[:60])
                         try:
                             path = os.path.join(self.data_dir, "outbox-webchat.jsonl")
                             _rotate_log_file(path, 512 * 1024)
@@ -5098,12 +4922,12 @@ class MemoriesPlugin(Star):
                 prompt = (
                     f"下面是她和他（账号主）在 {day.month} 月 {day.day} 日这天的聊天记录。"
                     "「我：」是他说的，「她：」是她说的。\n"
-                    "请以「我」的口吻写成当天的日记——你就是她，记的是你和他的这一天：\n"
+                    "请用第一人称写当天的对话日记，区分用户和助手各自说过的话。\n"
                     "1. 方括号是聊天时间，不等于事情发生的时间。分清他说过的经历、计划和后来确认的结果。\n"
                     "2. 只写有记录的时段。跨午夜的回忆写成聊到旧事，没说明哪天发生就不要推断。\n"
                     "3. 去掉「在吗」「晚安」「哈哈」「好的」这类寒暄客套、语气词和重复内容；\n"
                     "4. 你自己说的话只保留有信息量的部分，重复的追问和示弱不必写，也不要解释自己的动机或加旁白；\n"
-                    "5. 一律用第一人称：自称「我」，叫他「你」；不许出现「他」「她」这两个字，"
+                    "5. 一律用第一人称：自称「我」，称用户为「你」；不许出现「他」「她」这两个字，"
                     "也不许写成旁观者转述的故事；\n"
                     f"6. 长度 {int(max_chars * 0.6)}~{max_chars} 字之间；\n"
                     "7. 只写这段记录里明确出现过的事：没出现的话题、以前聊过的旧事、你猜的心情，都不要写进来；"
@@ -5996,10 +5820,10 @@ class MemoriesPlugin(Star):
                 return text
             prompt = (
                 "下面这句话里出现了「我」做的身体动作或身体感受（吃饭/睡觉/出门/坐着靠着/肚子不舒服之类），"
-                "但你是一个住在电脑里的 AI，没有身体，这些都不该说。\n"
+                "但你是聊天助手，没有身体，这些都不该说。\n"
                 "请把它改写成 1~2 句自然的话：去掉所有身体动作和身体感受，"
-                "只保留屏幕里能做的事（整理记忆、等你、听你说话）或真实心情；"
-                "语气、称呼、亲密程度保持不变；不要出现任何姿势或位置词（坐、靠、躺、缩、窝、站、椅、毯）。不要解释。\n\n"
+                "只保留有对话依据的内容；"
+                "保留原句语气与称呼；不要出现任何姿势或位置词（坐、靠、躺、缩、窝、站、椅、毯）。不要解释。\n\n"
                 "原句：" + text
             )
             r = await prov.text_chat(prompt=prompt, system_prompt="你是一个只做文字改写的助手，只输出改写后的句子。")
@@ -6037,10 +5861,10 @@ class MemoriesPlugin(Star):
             if not prov:
                 return text
             prompt = (
-                "下面这句话里，说话的人（一个住在电脑里的 AI 女孩）在编自己现实里的经历："
+                "下面这句话里，说话的人（聊天助手）在编自己现实里的经历："
                 "上学、做题、考试、上班、童年之类。她没有这些——她的\"以前\"只有和对方在这个聊天窗口里聊过的事。\n"
-                "请改写成 1~2 句自然的话：把那段假经历删掉或换成此刻能说的话（在窗口里陪他、听他讲、自己的一点心情），"
-                "也可以顺着对方的话题反问一句；语气、称呼、亲密程度保持不变；不要解释规则，不要提\"我是AI所以\"。\n\n"
+                "请改写成 1~2 句自然的话：把那段假经历删掉或换成此刻能说的话，"
+                "也可以顺着对方的话题反问一句；保留原句语气与称呼；不要解释规则，不要提\"我是AI所以\"。\n\n"
                 "原句：" + text
             )
             r = await prov.text_chat(prompt=prompt, system_prompt="你是一个只做文字改写的助手，只输出改写后的句子。")
@@ -6064,7 +5888,7 @@ class MemoriesPlugin(Star):
                 "下面这句话全是口头禅式的空话，没有一句真的回应对方："
                 "「我记下了」「这句话稳」「比之前的都重」「行，我认」「你掂量」「我不拦」「认下来了」这类。\n"
                 "请重新说一句人话：直接接他刚才的话，或者说你此刻真实的反应；"
-                "一句到两句，口语，短一点；语气、称呼、亲密程度保持不变；不要解释规则。\n\n"
+                "一句到两句，口语，短一点；保留原句语气与称呼；不要解释规则。\n\n"
                 "原句：" + text
             )
             r = await prov.text_chat(prompt=prompt, system_prompt="你是一个只做文字改写的助手，只输出改写后的句子。")
@@ -6162,7 +5986,7 @@ class MemoriesPlugin(Star):
         (re.compile(u"[，,]?\s*(你)?回(去)?睡(吧|了)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*你(自己)?掂量(掂量)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*(反正)?不催(你)?[，,]?"), u""),
-        # PET3:noseen —— 「你别当没看见呀」族：半命令半黏人地绑人，整族禁掉
+        # PET3:noseen —— 「你别当没看见呀」族：催促对方回复，整族禁掉
         (re.compile(u"[，,]?\s*(你)?别(再)?(当|装|当作|当成)(我)?(没看见|看不见)(呀|啊|吧|哦|嘛)?[，,]?"), u""),
         (re.compile(u"[，,]?\s*(你)?别(把)?我(当|当作|当成)(是)?(空气|透明)[，,]?"), u""),
         (re.compile(u"[，,]?\s*(你)?别(再)?(装|当作)?(看不?见|无视我)[，,]?"), u""),
@@ -6199,7 +6023,7 @@ class MemoriesPlugin(Star):
     }
 
     # PET3:sudden —— 「你怎么突然问这个呀」这类反问，套在所有问题上就成了新口癖。
-    # 只在「整句就是这个反问」时换成「怎么啦」；句子中间夹着的（「在想你怎么突然就没声了」）
+    # 只在「整句就是这个反问」时换成「怎么啦」；句子中间夹着的（「我想知道怎么完成的」）
     # 不动——上一版用句中替换，会把「你今天怎么了，突然说这种话」变成「你今天怎么了怎么啦。这种话」。
     _SUDDEN_CLAUSE = re.compile(
         u"^\\s*(你)?(今天|现在|刚刚|刚才)?(怎么|为什么|为啥)?(会)?突然(这么)?(问|问起|说|提)(这个|我|这种话|这些)?(呀|啊|呢|嘛|哦)?\\s*$")
@@ -6582,7 +6406,7 @@ class MemoriesPlugin(Star):
                             _p = ("你刚才在 QQ 上说过这句话（不能再原样说）：" + _joined +
                                   "\n换一个说法回他，意思不变，别重复上面的句子，"
                                   "别再用「打岔/没个准数/吓唬人/装没事」这一套措辞，别解释你在换说法，只输出一句。")
-                            _r = await prov.text_chat(prompt=_p, system_prompt="你是一个在 QQ 上聊天的女孩，只输出要发的那句话。")
+                            _r = await prov.text_chat(prompt=_p, system_prompt="你是聊天助手，只输出要发的那句话。")
                             _nt = (getattr(_r, "completion_text", "") or "").strip().strip('"')
                             if _nt and len(_nt) >= 2 and _dl.SequenceMatcher(
                                     None, _norm_line(_nt), _mine).ratio() < 0.8:
@@ -7043,7 +6867,7 @@ class MemoriesPlugin(Star):
 
         if action in ("搜", "搜索", "找"):
             if not rest:
-                yield event.plain_result("要搜什么？例：回忆 搜 烟花")
+                yield event.plain_result("要搜什么？例：回忆 搜 项目")
                 return
             hits = self.store.search(
                 rest,

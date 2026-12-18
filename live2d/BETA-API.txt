@@ -58,7 +58,7 @@ agent_tool.py 从 stdin 接收 tool call，把限定操作转发到本地 API。
 bridge_cli.py 支持所有主要接口；--url 可改端口。
 
 旧命令兼容：python bridge_cli.py vts-perform 15 --url http://127.0.0.1:61942
-通过桥接服务将公开 performances/15-flirt-layered.json 提交为 backend:vts，
+通过桥接服务将公开 performances/15-greeting-layered.json 提交为 backend:vts，
 复用现有编译、执行互斥和取消恢复；不再依赖未发布的 run_vts_comparison 模块。
 始终等待该任务的 completed/error/interrupted 回执，--wait 可保留但无需填写。
 completed 退出 0，error/interrupted 退出 1；execute --wait 同样遵循此退出规则。

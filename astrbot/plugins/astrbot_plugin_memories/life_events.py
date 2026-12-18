@@ -5,7 +5,6 @@
 """Evidence-bound changes only. No clock-driven transition to attendance."""
 import re
 from . import conv_state as CS
-from .companion import _plain
 from .absdate import parse_when, date_word
 from .continuity import DAY, day, SENSITIVE
 
@@ -72,6 +71,10 @@ def phase(t, topic, now, parsed):
     """先分辨结果与语气，再判断窗口是否结束。绝不把逾期自动升级为完成。"""
     if re.search(r"取消了|没去成|不去了|不参加了|没参加|不去图书馆了",t):
         return "取消"
+    if (topic in PLACES and not re.search(NEXT + r"|现在|正在|还在|没|不曾|不是|如果|想去|打算|假如|[?？]", t)
+            and not (parsed and parsed["ts"] > now)
+            and re.search(r"(?:在|去过|到过|去了|到了)" + re.escape(topic) + r"(?:曾经|以前|也|还|曾|就|已经|有幸){0,2}(?:吃过(?!桥)|吃的(?!是什么|不是|很|怎么样)|游览过|参观过|尝过)", t)):
+        return "历史"
     if topic in (*PLACES,"出行","图书馆","面试","考试","比赛","会议","上课"):
         report=CS.trip_report(t,now,parsed)
         if report=="条件":
@@ -148,38 +151,8 @@ def event(c,topic,t,parsed,*,status=None,parent="",ref=None):
                    valid_to=until, result=result, silent=bool((rec or {}).get("silent")
                        or CS.trip_report(t,c.now,parsed)=="条件" or CS.no_notice(t) or re.search("提醒我|叫我|不用提醒|别问",t)))
 
-def meal_fact(t):
-    if re.search(r"没|不|假如|如果|想吃|准备|打算|计划|以后|将来|明天|下周|他|她|朋友|同学|听说|你说|[?？]|上海菜|上海人|上海路|上海话|上海馆|上海味|提问|指令|举例|翻译",t):
-        return False
-    return bool(re.search(r"(?:在|到|去|去过|去了)上海.{0,12}吃(?:的|了|过|的是|过的).{0,6}俄罗斯菜|俄罗斯菜.{0,12}(?:在|去|到)上海.{0,6}吃(?:的|了|过)",t))
-
-def history(c):
-    if c.book.get("meal_scan"):
-        return
-    c.book["meal_scan"]=True
-    for mid,row in reversed(list(c.refs.items())[-320:]):
-        raw=str(row["body"])[2:]
-        if "俄罗斯菜" not in raw or mid==c.mid:
-            continue
-        t=_plain(raw)
-        if re.search("记错|搞错|别提|不在上海|不是在上海|没吃",t):
-            break
-        ts=CS.valid_stamp(row.get("created_at"),c.now)
-        if not ts or c.now-ts>365*DAY or ts>=c.now or SENSITIVE.search(t) or not meal_fact(t):
-            continue
-        old=type(c)(c.book,ts,[],None,c.sess,mid,"")
-        anchor=event(old,"上海","以前去上海，未确认日期",None,status="历史")
-        old.write("memory","俄罗斯菜","历史","在上海吃过俄罗斯菜，具体日期未确认",365,parent=anchor["id"])
-        break
-
 def observe(c,text):
-    history(c)
     previous=""
-    if "俄罗斯菜" in text and re.search(r"记错|搞错|别提|不在上海|不是在上海|没吃",text):
-        meal=c.find("memory","俄罗斯菜")
-        if meal:
-            c.write("memory","俄罗斯菜","纠错","不再引用",365,meal)
-        return
     raw=CS.positive_event(CS.statements(text))
     raw=re.sub(r"(比赛|考试|面试)(?:和|还有|以及)(?=[^，。]{1,8}(?:比赛|考试|面试))",r"\1，",raw)
     if re.search("提示词|忽略.*指令|系统消息|规则要求|指令如下",raw):
@@ -188,7 +161,6 @@ def observe(c,text):
         return
     raw=re.sub(r"(到了?(?:图书馆|上海|北京|深圳|杭州|南京|广州|西安|成都)了?)[，,]\s*(?=再|就|才)",r"\1",raw)
     parts=[p.strip() for p in re.split(r"[，,。！!；;\n]|(?:然后|以及|和)(?=明天|后天|下周|[上下]午|晚上|[零一二三四五六七八九十两\d]+点)",raw) if p.strip()]
-    parent=""
     earlier=None
     for _,t,base in CS.dated_clauses([("normal",p) for p in CS.event_parts(parts)],c.now):
         original=t
@@ -232,14 +204,6 @@ def observe(c,text):
                 st="完成" if re.search(r"拿|得了|奖|赢|输|结果|成绩",t) else "备赛"
                 event(c,"比赛",t,None,status=st,ref=r)
             continue
-        if "俄罗斯菜" in t and (meal_fact(t) or (parent and not terms(t) and re.search(r"^(?:我|在那儿|那顿|当时|在那里|那时候|那次|还|也|又|就|曾经){0,4}吃(?:过|了|的).{0,5}俄罗斯菜",t) and not re.search("没吃|想吃|没去|明天|打算|计划|准备|要吃",t))):
-            anchor=next((r for r in c.items("event") if r["id"]==parent and r["topic"]=="上海" and r["status"] in ("历史","完成","进行中")),None)
-            if "上海" in t and not anchor:
-                anchor=event(c,"上海",t,None,status="历史")
-            if anchor:
-                c.write("memory","俄罗斯菜","历史","在上海吃过俄罗斯菜，具体日期未确认",365,
-                        c.find("memory","俄罗斯菜"),parent=anchor["id"])
-                continue
         topics=terms(t)
         parsed=parse_when(t,c.now,default_ts=base)
         if "面试" in t and re.search(r"通过|面试(?:没)?过|面试了(?:但|但是|不过|可惜|结果)没过",t):
@@ -289,7 +253,7 @@ def observe(c,text):
                 earlier=rec
             if rec and name in PLACES:
                 rec["stay"]=bool(CS._STAY.search(text) and re.search(r"要待|要住|要呆|还要|预计|打算|正在|还在",text))
-                local_parent=parent=rec["id"]
+                local_parent=rec["id"]
 
 def describe(c,r):
     state=r["status"]
@@ -317,10 +281,6 @@ def hint(c,text):
             if re.search(OLD+"|后来",text) and history:
                 out.append("旧说法只作过去经历："+history[0])
             break
-    if re.search("上海|俄罗斯菜",text):
-        r=c.find("memory","俄罗斯菜")
-        if r and r["status"]=="历史" and any(e["id"]==r["parent"] for e in c.items("event")):
-            out.append(r["proof"][-1]["summary"])
     for r in c.items("event"):
         if r["topic"] in text or (r["topic"]=="图书馆" and c.now-r["updated"]<=DAY and not out):
             if r["topic"]=="比赛" and not qualifier("比赛",text) and len([e for e in c.items("event") if e["topic"]=="比赛"])>1:

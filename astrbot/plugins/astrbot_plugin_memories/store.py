@@ -8,20 +8,21 @@
 
     {
       "id": "a1b2c3d4e5f6",
-      "title": "第一次一起看烟花",
-      "body": "那天风很大，他把外套披在我身上",
+      "title": "示例项目验收",
+      "body": "示例项目已完成测试",
       "kind": "event",              # event / promise / preference / wound
       "people": ["示例用户"],
       "tags": ["重要"],
       "cake": 3,                    # 蛋糕值：正=甜，负=苦
       "hits": 2,
-      "history": [{"delta": 1, "reason": "他说记得那天", "at": 1792...}],
+      "history": [{"delta": 1, "reason": "确认测试通过", "at": 1792...}],
       "created_at": ..., "updated_at": ..., "last_hit_at": ...
     }
 """
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import math
 import os
@@ -55,8 +56,7 @@ CAKE_MAX = 10
 # 归属：owner = 某个人的 QQ；"public" = 谁都能想起的公共记忆；"" = 老数据（按 legacy_owner 处理）
 PUBLIC = "public"
 LEGACY_OWNER = os.environ.get("XIAOJING_OWNER_QQ", "0")  # 账号主 QQ：部署时用环境变量 XIAOJING_OWNER_QQ 指定
-# 账号主：可以看到全部回忆（别人跟机器人聊过的内容，账号主问起可以复述）；
-# 反过来，账号主的记忆对其他任何人一律不可见。
+# 默认仅向本人展示私有记忆，共享内容须显式标记为 public。
 MASTER_QQ = LEGACY_OWNER
 
 FIDELITY_CLEAR = "clear"
@@ -177,17 +177,16 @@ _SYNONYMS = {
     "吃饭": ["吃饭", "吃东西", "用餐", "下馆子", "早饭", "午饭", "晚饭"],
     "吃": ["吃饭", "吃东西", "饿"],
     "饿": ["饿", "吃", "肚子"],
-    "生气": ["生气", "不高兴", "介意", "吃醋", "不开心"],
+    "生气": ["生气", "不高兴", "介意", "不开心"],
     "不高兴": ["不高兴", "生气", "介意", "不舒服", "委屈"],
-    "吃醋": ["吃醋", "介意", "不高兴", "酸"],
     "睡": ["睡", "睡觉", "困", "熬夜", "夜里"],
     "熬夜": ["熬夜", "睡", "几点睡", "太晚"],
     "工作": ["工作", "上班", "加班", "忙"],
     "加班": ["加班", "工作", "上班", "忙"],
     "妹妹": ["妹妹", "姐", "姐姐"],
     "姐姐": ["姐姐", "妹妹"],
-    "喜欢": ["喜欢", "爱", "心动", "想你"],
-    "想念": ["想你", "想念", "惦记"],
+    "喜欢": ["喜欢", "偏好", "爱好"],
+    "想念": ["想念", "惦记", "怀念"],
     "家": ["家", "家里", "回家", "屋子"],
     "考试": ["考试", "复习", "成绩", "考"],
     "身体": ["身体", "不舒服", "生病", "累"],
@@ -736,7 +735,7 @@ class MemoryStore:
         A) 只拿正文够长的记忆参与检索：聊天记录里大量「没事」「嗯」这类
            填充句不是记忆，命中它们只会把名额挤掉。
         B) 必须命中「稀有词」才算相关：只出现在很少几条记忆里的词（训练赛、
-           学姐、图书馆）才代表真的沾边；只命中「没事」「今天」这种满库都是
+           项目名、负责人）才代表真的沾边；只命中「没事」「今天」这种满库都是
            的词，分数再高也不收。
         """
         q = grams(query)
@@ -881,7 +880,7 @@ class MemoryStore:
             if score >= min_score:
                 scored.append((score, dict(row)))
         # PET3:semantic —— 向量召回补漏：BM25 一个字都撞不上但意思相近的（
-        # 「你知道我说的是谁吗」→「图书馆学姐」）从这里捞回来。
+        # 「你知道我说的是谁吗」→「项目负责人」）从这里捞回来。
         if semantic and _vec_enabled() and _vec_mod is not None:
             try:
                 for vid, sim in _vec_mod.query(query, k=semantic_top_k, min_sim=semantic_min_sim):

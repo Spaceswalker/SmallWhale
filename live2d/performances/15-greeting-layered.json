@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "title": "侧目试探 → 靠近逗你 → 带笑回望",
-  "intent": "含蓄的暧昧挑逗：侧目观察你，微笑歪头，抚胸靠近，眨一只眼，再稍稍退回带笑看你。",
-  "summary": "成年默认体型。眼神先行，头身随后；靠近后留出停顿，抚胸、轻挑眉与单眼眨眼，最后舒展回正。",
+  "title": "侧目 → 微笑 → 回望",
+  "intent": "转向观众，微笑、眨眼致意，再回到原位。",
+  "summary": "演示视线、头身联动、前倾和表情恢复。",
   "view": "portrait",
   "group": "expressive",
-  "icon": "♡",
-  "caption": "侧目 · 靠近 · 单眼眨眼 · 30 秒",
+  "icon": "◡",
+  "caption": "侧目 · 微笑致意 · 29 秒",
   "actions": [
     {
       "kind": "trajectory",
@@ -409,6 +409,14 @@
       "kind": "blink",
       "at": 25,
       "duration": 0.8
+    },
+    {
+      "kind": "expression",
+      "name": "前倾",
+      "at": 7,
+      "duration": 4,
+      "strength": 0.12,
+      "layer": "overlay"
     }
   ]
 }
